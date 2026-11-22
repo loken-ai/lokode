@@ -2232,7 +2232,9 @@ impl Agent {
                         )))
                         .await;
                     self.session.push(Message::assistant(raw));
-                    break;
+                    self.end_turn(&events, Some(crate::sound::Outcome::Error))
+                        .await;
+                    return Ok(());
                 }
             };
 
@@ -5965,6 +5967,30 @@ mod tests {
                 .any(|e| matches!(e, AgentEvent::ToolResult { name, .. }
                 if name == "read_file")),
             "the file was never read: {events:?}"
+        );
+    }
+
+    /// An envelope answer that cannot be repaired ends the turn with an error.
+    #[tokio::test]
+    async fn an_answer_past_repair_ends_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        let answers: Vec<String> = (0..2 * (MAX_REPAIR_ATTEMPTS + 2))
+            .map(|_| {
+                sse(&[
+                    r#"{"choices":[{"delta":{"content":"not json at all"}}]}"#,
+                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                ])
+            })
+            .collect();
+        let backend = fake_backend(answers).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Envelope);
+        let events = drive(&mut agent, "what does a.txt say").await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice(n) if n.contains("gave up after"))),
+            "{events:?}"
         );
     }
 
