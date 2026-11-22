@@ -646,6 +646,11 @@ const RESTATE_CALL: &str = "Your answer was empty. The tool call you wrote is in
                             reasoning, where it is not read as a call. Make the call again \
                             as a tool call.";
 
+/// What the model is told when it wrote a tool call as text.
+const UNREAD_CALL: &str = "The tool call you wrote is in your answer as text, where it is not \
+                           read as a call, so nothing was run. Make the call again as a tool \
+                           call.";
+
 /// What the model is told when its answer was cut at the token limit with no call in it.
 const CUT_ANSWER: &str = "Your answer was cut at the token limit, so nothing in it was \
                           carried out. Do not write a file's content in your answer. Change an \
@@ -755,6 +760,8 @@ pub struct TurnTally {
     pub restated: bool,
     /// Whether the model was asked to carry out what an answer cut at the token limit held.
     pub cut_resumed: bool,
+    /// How many times the model was asked again for a tool call it wrote as text.
+    pub unread_calls: usize,
     /// How many steps the turn took to its first change, once it has made one.
     pub first_change: Option<usize>,
     /// The step of the turn's last change, counted from one.
@@ -944,6 +951,10 @@ pub struct Agent {
     /// Whether this turn has already been asked to go and look.
     /// Once: a nudge that repeats is an argument.
     pub nudged: bool,
+    /// Whether something has shown that the backend passes the tool definitions to the current
+    /// model: the probe's call, or a call the backend returned as one.
+    /// A tool call written as text is then asked for again, and the session stays native.
+    pub native_tools_shown: bool,
     /// The window the history is currently sized to, so the server saying the same thing again
     /// costs nothing and saying something new is noticed.
     pub window_in_use: usize,
@@ -1378,6 +1389,9 @@ impl Agent {
                 self.session.push(Message::user(text));
             }
             Control::Protocol(protocol) => {
+                if protocol == ToolProtocol::Native {
+                    self.native_tools_shown = true;
+                }
                 // Only where the protocol was left open.
                 // A session told which protocol to speak keeps speaking it, and is told when the
                 // backend disagrees.
@@ -1664,6 +1678,8 @@ impl Agent {
             return format!("already on {name}");
         }
         let previous = std::mem::replace(&mut self.cfg.model, name.clone());
+        // What showed the tool definitions reach a model holds for that model alone.
+        self.native_tools_shown = false;
         // A window belongs to a model, and so does the tokenizer the budget was calibrated against.
         // Carrying either over carries a measurement of the model that just left.
         self.forget_model_calibration(&name);
@@ -2084,16 +2100,29 @@ impl Agent {
                 }
             }
 
+            if self.cfg.protocol == ToolProtocol::Native
+                && matches!(&attempt, Ok(c) if !c.calls.is_empty())
+            {
+                self.native_tools_shown = true;
+            }
+
             // A backend can also take the tool definitions and drop them.
             // Nothing fails: the model is simply never told it has tools, and writes the call it
             // wanted to make into its answer.
             // The tell is an answer that names a tool the model was given no way to call.
-            if self.cfg.allow_fallback
-                && self.cfg.protocol == ToolProtocol::Native
-                && step == 0
+            //
+            // Once something has shown that the definitions reach the model, the same answer is a
+            // call the model wrote badly.
+            // It is asked for again, up to the repair bound, and the session stays native.
+            // Past the bound the session falls back as when nothing had shown it.
+            let unread_call = self.cfg.protocol == ToolProtocol::Native
+                && (step == 0 || self.this_turn.unread_calls > 0)
                 && matches!(&attempt, Ok(c) if c.calls.is_empty()
-                    && calls_a_tool_in_prose(&self.registry, &c.text))
-            {
+                    && calls_a_tool_in_prose(&self.registry, &c.text));
+            let ask_again = unread_call
+                && self.native_tools_shown
+                && self.this_turn.unread_calls < MAX_REPAIR_ATTEMPTS;
+            if self.cfg.allow_fallback && unread_call && !ask_again {
                 tracing::warn!("the backend ignored the tool definitions; using the envelope");
                 self.fall_back_to_envelope();
                 let _ = events
@@ -2267,6 +2296,20 @@ impl Agent {
                         ))
                         .await;
                     self.session.push(Message::user(RESTATE_CALL));
+                    self.close_step(record);
+                    continue;
+                }
+                // A call written as text on a backend shown to pass the tools on.
+                if ask_again {
+                    self.this_turn.unread_calls += 1;
+                    let _ = events
+                        .send(AgentEvent::Notice(
+                            "the model wrote a tool call as text, where it is not read; \
+                             asking it to make the call"
+                                .into(),
+                        ))
+                        .await;
+                    self.session.push(Message::user(UNREAD_CALL));
                     self.close_step(record);
                     continue;
                 }
@@ -3924,6 +3967,7 @@ mod tests {
             checked_this_step: Default::default(),
             check: Default::default(),
             nudged: false,
+            native_tools_shown: false,
             window_in_use: 0,
             barren: Default::default(),
             failures: Default::default(),
@@ -5766,6 +5810,162 @@ mod tests {
             "the file was never read"
         );
         assert_eq!(agent.cfg.protocol, ToolProtocol::Envelope);
+    }
+
+    /// A tool call the model wrote as text, half JSON and half XML.
+    const WRITTEN_CALL: &str = r#"{"choices":[{"delta":{"content":"<tool_call>{\"name\": \"read_file\", <parameter=path>a.txt</parameter></tool_call>"}}]}"#;
+
+    /// A native call to read `a.txt`.
+    const NATIVE_READ: &str = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_file","arguments":"{\"path\": \"a.txt\"}"}}]}}]}"#;
+
+    /// Whether a request asked again for a call written as text, under the native protocol.
+    fn asks_again_natively(request: &serde_json::Value) -> bool {
+        request.get("tools").is_some()
+            && request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"] == UNREAD_CALL)
+    }
+
+    /// A probe that got a call back shows the tools reach the model.
+    /// A call written as text at the first step is then asked for again, and the session stays
+    /// native.
+    #[tokio::test]
+    async fn a_call_written_as_text_after_a_positive_probe_is_asked_for_again() {
+        let h = Harness::new(Answer::Yes);
+        h.write("a.txt", "forty two");
+        let backend = fake_backend(vec![
+            sse(&[
+                WRITTEN_CALL,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            sse(&[
+                NATIVE_READ,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ]),
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"it says forty two"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+        ])
+        .await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.cfg.allow_fallback = true;
+        let (tx, _rx) = mpsc::channel(8);
+        agent
+            .control(Control::Protocol(ToolProtocol::Native), &tx)
+            .await;
+        let events = drive(&mut agent, "what does a.txt say").await;
+
+        assert_eq!(agent.cfg.protocol, ToolProtocol::Native);
+        assert!(
+            !events.iter().any(|e| matches!(e, AgentEvent::Notice(n)
+                if n.contains("ignored them"))),
+            "the session fell back to the envelope: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { name, .. }
+                if name == "read_file")),
+            "the file was never read"
+        );
+        let sent = backend.seen.lock().unwrap();
+        assert!(asks_again_natively(&sent[1]), "{}", sent[1]);
+    }
+
+    /// A native call earlier in the session shows the tools reach the model.
+    /// A call written as text at the first step of a later turn is asked for again.
+    #[tokio::test]
+    async fn a_call_written_as_text_after_a_native_call_is_asked_for_again() {
+        let h = Harness::new(Answer::Yes);
+        h.write("a.txt", "forty two");
+        let backend = fake_backend(vec![
+            sse(&[
+                NATIVE_READ,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ]),
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"it says forty two"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            sse(&[
+                WRITTEN_CALL,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            sse(&[
+                NATIVE_READ,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ]),
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"still forty two"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+        ])
+        .await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.cfg.allow_fallback = true;
+        drive(&mut agent, "what does a.txt say").await;
+        let events = drive(&mut agent, "and now").await;
+
+        assert_eq!(agent.cfg.protocol, ToolProtocol::Native);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { name, .. }
+                if name == "read_file")),
+            "the file was never read again: {events:?}"
+        );
+        let sent = backend.seen.lock().unwrap();
+        assert!(asks_again_natively(&sent[3]), "{}", sent[3]);
+    }
+
+    /// Asking again is bounded by the repair bound.
+    /// Past it the session falls back to the envelope.
+    #[tokio::test]
+    async fn a_call_written_as_text_past_the_repair_bound_falls_back() {
+        let h = Harness::new(Answer::Yes);
+        h.write("a.txt", "forty two");
+        let mut answers: Vec<String> = (0..=MAX_REPAIR_ATTEMPTS)
+            .map(|_| {
+                sse(&[
+                    WRITTEN_CALL,
+                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                ])
+            })
+            .collect();
+        answers.push(sse(&[
+            r#"{"choices":[{"delta":{"content":"{\"assistant_text\":\"\",\"tool_calls\":[{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}]}"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]));
+        answers.push(sse(&[
+            r#"{"choices":[{"delta":{"content":"{\"assistant_text\":\"it says forty two\",\"tool_calls\":[]}"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]));
+        let backend = fake_backend(answers).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.cfg.allow_fallback = true;
+        agent.cfg.max_steps = MAX_REPAIR_ATTEMPTS + 2;
+        let (tx, _rx) = mpsc::channel(8);
+        agent
+            .control(Control::Protocol(ToolProtocol::Native), &tx)
+            .await;
+        let events = drive(&mut agent, "what does a.txt say").await;
+
+        let asked_again = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::Notice(n) if n.contains("as text")))
+            .count();
+        assert_eq!(asked_again, MAX_REPAIR_ATTEMPTS, "{events:?}");
+        assert_eq!(agent.cfg.protocol, ToolProtocol::Envelope);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::ToolResult { name, .. }
+                if name == "read_file")),
+            "the file was never read: {events:?}"
+        );
     }
 
     /// A sub-session says as much as any other session, and a long answer says more than the events

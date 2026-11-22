@@ -152,27 +152,27 @@ pub async fn run(
     // A run with one prompt has no second chance.
     // A step spent finding out that the backend drops the tool definitions is a step of the budget.
     // Its answer is a fragment of a tool call presented as prose.
-    if cfg.tool_protocol == crate::app::ProtocolChoice::Auto
-        && crate::backend::probe::ignores_native_tools(
+    // A positive answer is held too.
+    // A later call that comes back as text is then taken for the model's slip.
+    if cfg.tool_protocol == crate::app::ProtocolChoice::Auto {
+        let found = crate::backend::probe::native_tools(
             agent.backend.clone(),
             &agent.cfg.model.clone(),
             shutdown.child_token(),
         )
-        .await
-    {
-        agent
-            .control(
-                crate::agent::agent_loop::Control::Protocol(
-                    crate::agent::protocol::ToolProtocol::Envelope,
-                ),
-                &tx,
-            )
-            .await;
-        mcp.notices.push(
-            "the backend accepts tool definitions and ignores them; tool calls travel as \
-             the JSON envelope"
-                .to_string(),
-        );
+        .await;
+        if let Some(protocol) = found.protocol() {
+            agent
+                .control(crate::agent::agent_loop::Control::Protocol(protocol), &tx)
+                .await;
+        }
+        if found == crate::backend::probe::NativeTools::Ignored {
+            mcp.notices.push(
+                "the backend accepts tool definitions and ignores them; tool calls travel as \
+                 the JSON envelope"
+                    .to_string(),
+            );
+        }
     }
 
     let cancel = shutdown.child_token();

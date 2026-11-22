@@ -559,14 +559,12 @@ async fn open(
         let model = agent.cfg.model.clone();
         let (control, token) = (control_tx.clone(), shutdown.child_token());
         tokio::spawn(async move {
-            if crate::backend::probe::ignores_native_tools(backend, &model, token).await {
-                protocol_cell.set(crate::agent::protocol::ToolProtocol::Envelope);
-                let _ = control
-                    .send(Control::Protocol(
-                        crate::agent::protocol::ToolProtocol::Envelope,
-                    ))
-                    .await;
-            }
+            let found = crate::backend::probe::native_tools(backend, &model, token).await;
+            let Some(protocol) = found.protocol() else {
+                return;
+            };
+            protocol_cell.set(protocol);
+            let _ = control.send(Control::Protocol(protocol)).await;
         });
     }
 

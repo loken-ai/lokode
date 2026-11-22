@@ -285,6 +285,7 @@ impl Tool for Delegate {
             checked_this_step: Default::default(),
             check: Default::default(),
             nudged: false,
+            native_tools_shown: false,
             window_in_use: 0,
             barren: Default::default(),
             failures: Default::default(),

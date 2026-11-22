@@ -105,18 +105,16 @@ pub async fn run(mut cfg: AppConfig) -> Result<()> {
         let notices = agent_evt_tx.clone();
         let cell = protocol_cell.clone();
         tokio::spawn(async move {
-            if crate::backend::probe::ignores_native_tools(backend, &model_probed, token).await {
-                cell.set(crate::agent::protocol::ToolProtocol::Envelope);
-                let _ = tx
-                    .send(crate::agent::agent_loop::Control::Protocol(
-                        crate::agent::protocol::ToolProtocol::Envelope,
-                    ))
-                    .await;
-                let _ = notices
-                    .send(AgentEvent::Protocol(
-                        crate::agent::protocol::ToolProtocol::Envelope,
-                    ))
-                    .await;
+            let found = crate::backend::probe::native_tools(backend, &model_probed, token).await;
+            let Some(protocol) = found.protocol() else {
+                return;
+            };
+            cell.set(protocol);
+            let _ = tx
+                .send(crate::agent::agent_loop::Control::Protocol(protocol))
+                .await;
+            if protocol == crate::agent::protocol::ToolProtocol::Envelope {
+                let _ = notices.send(AgentEvent::Protocol(protocol)).await;
             }
         });
     }

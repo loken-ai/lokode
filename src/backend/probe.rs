@@ -17,6 +17,7 @@ use futures::StreamExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::protocol::ToolProtocol;
 use crate::backend::client::StreamEvent;
 use crate::backend::provider::{Provider, TurnRequest};
 use crate::backend::wire::{Message, ToolSpec};
@@ -26,19 +27,41 @@ use crate::backend::wire::{Message, ToolSpec};
 /// Named so it cannot be mistaken for a real tool in a log.
 const PROBE_TOOL: &str = "lokode_probe_ping";
 
-/// Whether the backend took the tool definitions and dropped them.
+/// What the probe found out about the `tools` field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeTools {
+    /// The model made the call it was asked for.
+    Honoured,
+    /// The model answered without a call: the definitions never reached it.
+    Ignored,
+    /// Nothing definite came back.
+    Unknown,
+}
+
+impl NativeTools {
+    /// The protocol this answer shows to work, when it shows one.
+    pub fn protocol(self) -> Option<ToolProtocol> {
+        match self {
+            NativeTools::Honoured => Some(ToolProtocol::Native),
+            NativeTools::Ignored => Some(ToolProtocol::Envelope),
+            NativeTools::Unknown => None,
+        }
+    }
+}
+
+/// Whether the backend passes the tool definitions on to the model.
 ///
 /// Only a definite answer counts.
 /// A request that failed proves nothing about the field: it may be the model, the network or
 /// the load.
 /// It leaves the session on what it was told.
-pub async fn ignores_native_tools(
+pub async fn native_tools(
     backend: Arc<dyn Provider>,
     model: &str,
     cancel: CancellationToken,
-) -> bool {
+) -> NativeTools {
     if !backend.capabilities().native_tools {
-        return false;
+        return NativeTools::Unknown;
     }
     let req = TurnRequest {
         model: model.to_string(),
@@ -66,14 +89,14 @@ pub async fn ignores_native_tools(
         Ok(s) => s,
         Err(e) => {
             tracing::debug!(why = %format!("{e:#}"), "tool probe did not answer");
-            return false;
+            return NativeTools::Unknown;
         }
     };
     let mut called = false;
     loop {
         let next = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return false,
+            _ = cancel.cancelled() => return NativeTools::Unknown,
             next = stream.next() => next,
         };
         match next {
@@ -85,16 +108,17 @@ pub async fn ignores_native_tools(
             // A stream that broke says nothing either way.
             Some(Err(e)) => {
                 tracing::debug!(why = %format!("{e:#}"), "tool probe stream failed");
-                return false;
+                return NativeTools::Unknown;
             }
             None => break,
         }
     }
-    if !called {
-        tracing::warn!(
-            model,
-            "the backend took the tool definitions and ignored them"
-        );
+    if called {
+        return NativeTools::Honoured;
     }
-    !called
+    tracing::warn!(
+        model,
+        "the backend took the tool definitions and ignored them"
+    );
+    NativeTools::Ignored
 }
