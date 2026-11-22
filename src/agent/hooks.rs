@@ -12,7 +12,7 @@
 //! | Exit | Meaning |
 //! |---|---|
 //! | 0 | go on. What it printed is handed on, or read as a decision when it is a JSON object |
-//! | 2 | block. What it printed to its error output, or else to its output, says why |
+//! | 2 | block. What it printed to its output and error output says why |
 //! | other | it failed. A pre-tool hook that fails blocks the call |
 //!
 //! A decision is `{"decision": "block", "reason": "..."}`.
@@ -223,7 +223,11 @@ pub async fn run(hook: &Hook, event: Event, root: &Path, tool: &str, input: &Val
     let ran = match (code, decision) {
         (Some(2), _) => Ran {
             blocked: true,
-            output: if stderr.is_empty() { stdout } else { stderr },
+            output: [stdout, stderr]
+                .into_iter()
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
             ..Default::default()
         },
         (Some(0), Some(d)) => {
@@ -276,16 +280,25 @@ pub async fn run(hook: &Hook, event: Event, root: &Path, tool: &str, input: &Val
 
 /// A hook's output lands in the conversation, so it is bounded.
 /// A build log does not fill the window.
-fn bounded(mut text: String) -> String {
-    if text.len() > OUTPUT_CHARS {
-        let cut = (0..=OUTPUT_CHARS)
-            .rev()
-            .find(|&i| text.is_char_boundary(i))
-            .unwrap_or(0);
-        text.truncate(cut);
-        text.push_str("\n… (the rest of the hook's output was dropped)");
+fn bounded(text: String) -> String {
+    if text.len() <= OUTPUT_CHARS {
+        return text;
     }
-    text
+    let half = OUTPUT_CHARS / 2;
+    // The head ends and the tail starts on character boundaries.
+    let head = (0..=half)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    let tail = (text.len() - half..=text.len())
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(text.len());
+    format!(
+        "{}\n… ({} bytes dropped from the middle) …\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..]
+    )
 }
 
 /// What hooks said, as one block with a heading, or nothing when they said nothing.
@@ -341,9 +354,9 @@ mod tests {
     /// Another failure blocks only a pre-tool hook.
     #[tokio::test]
     async fn exit_codes_say_what_a_hook_decided() {
-        let ran = once("echo not on this branch >&2; exit 2", Event::TurnEnd).await;
+        let ran = once("echo stdout; echo stderr >&2; exit 2", Event::TurnEnd).await;
         assert!(ran.blocked);
-        assert_eq!(ran.output, "not on this branch");
+        assert_eq!(ran.output, "stdout\nstderr");
         assert!(once("exit 1", Event::PreTool).await.blocked);
         let ran = once("exit 1", Event::PostTool).await;
         assert!(!ran.blocked && ran.failed);
@@ -401,5 +414,42 @@ mod tests {
         // SAFETY: signal 0 only asks whether the process is there.
         let alive = unsafe { libc::kill(pid, 0) } == 0;
         assert!(!alive, "the hook's child {pid} outlived it");
+    }
+
+    /// A blocking hook shows both stdout and stderr.
+    #[tokio::test]
+    async fn a_blocking_hook_shows_both_streams() {
+        let ran = once(
+            "sh -c 'echo this goes to stdout; echo this goes to stderr >&2; exit 2'",
+            Event::TurnEnd,
+        )
+        .await;
+        assert!(ran.blocked);
+        assert!(ran.output.contains("this goes to stdout"));
+        assert!(ran.output.contains("this goes to stderr"));
+    }
+
+    /// Long output keeps beginning and end with a note of what was dropped.
+    #[test]
+    fn long_output_keeps_beginning_and_end() {
+        let long_text: String = (0..1000)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let bounded = bounded(long_text);
+        assert!(bounded.starts_with("line 0"));
+        assert!(bounded.ends_with("line 999"));
+        assert!(bounded.contains("bytes dropped"));
+    }
+
+    /// A cut that falls inside a multi-byte character moves to the next boundary.
+    #[test]
+    fn a_cut_inside_a_character_moves_to_a_boundary() {
+        for shift in 0..3 {
+            let text = format!("{}{}", "a".repeat(shift), "é".repeat(OUTPUT_CHARS));
+            let bounded = bounded(text);
+            assert!(bounded.contains("bytes dropped from the middle"));
+            assert!(bounded.ends_with('é'));
+        }
     }
 }
