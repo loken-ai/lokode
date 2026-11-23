@@ -279,7 +279,11 @@ fn strip_html(input: &str) -> String {
 /// How far to skip if `rest` opens `tag`, or `None` if it does not.
 fn skip_element(rest: &str, tag: &str) -> Option<usize> {
     let open = format!("<{tag}");
-    if !rest.len().ge(&open.len()) || !rest[..open.len()].eq_ignore_ascii_case(&open) {
+    // `get` is `None` where the tag's length ends inside a character of the page.
+    if !rest
+        .get(..open.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(&open))
+    {
         return None;
     }
     // The character after the name must end it, or `<scripts>` would match `<script`.
@@ -323,6 +327,13 @@ fn decode_entities(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_test_that_ends_inside_a_character_does_not_match() {
+        assert_eq!(skip_element("<scrip\u{e027}t>", "script"), None);
+        assert_eq!(skip_element("<\u{e9}", "style"), None);
+        assert!(skip_element("<SCRIPT>x</script>y", "script").is_some());
+    }
 
     #[tokio::test]
     async fn non_http_schemes_are_refused() {
