@@ -39,6 +39,8 @@ const API_VERSION: &str = "2023-06-01";
 pub struct AnthropicProvider {
     http: reqwest::Client,
     base: String,
+    /// False once the server refused `output_config.effort`.
+    effort_supported: std::sync::atomic::AtomicBool,
 }
 
 impl AnthropicProvider {
@@ -63,7 +65,45 @@ impl AnthropicProvider {
                 .default_headers(headers)
                 .build()?,
             base,
+            effort_supported: std::sync::atomic::AtomicBool::new(true),
         })
+    }
+
+    /// Post a request, without the effort level once the server has refused it.
+    ///
+    /// A 4xx whose body names `effort` or `output_config` is answered by asking again without
+    /// the level, and the refusal is remembered for the requests after it.
+    async fn post(&self, req: &TurnRequest, stream: bool) -> Result<reqwest::Response> {
+        use std::sync::atomic::Ordering;
+        loop {
+            let mut body = render(req, stream);
+            let supported = self.effort_supported.load(Ordering::Relaxed);
+            let sent_effort = supported && body.get("output_config").is_some();
+            if !supported {
+                body.as_object_mut().map(|b| b.remove("output_config"));
+            }
+            let resp = self
+                .http
+                .post(self.url())
+                .json(&body)
+                .send()
+                .await
+                .context("POST /v1/messages")?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if sent_effort
+                && status.is_client_error()
+                && (text.contains("effort") || text.contains("output_config"))
+            {
+                tracing::warn!(%status, why = %text, "backend will not take effort; asking without it");
+                self.effort_supported.store(false, Ordering::Relaxed);
+                continue;
+            }
+            return Err(anyhow!("anthropic {status}: {text}"));
+        }
     }
 
     fn url(&self) -> String {
@@ -164,6 +204,11 @@ pub fn render(req: &TurnRequest, stream: bool) -> Value {
     });
     if let Some(t) = req.temperature {
         body["temperature"] = json!(t);
+    }
+    // The level goes in `output_config.effort`.
+    // A request that does not reason carries none.
+    if let (true, Some(effort)) = (req.reason, req.effort) {
+        body["output_config"] = json!({"effort": effort.label()});
     }
     if let Some(s) = system {
         body["system"] = json!(s);
@@ -365,18 +410,7 @@ impl Provider for AnthropicProvider {
     }
 
     async fn stream(&self, req: TurnRequest) -> Result<ChunkStream> {
-        let resp = self
-            .http
-            .post(self.url())
-            .json(&render(&req, true))
-            .send()
-            .await
-            .context("POST /v1/messages")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("anthropic {status}: {body}"));
-        }
+        let resp = self.post(&req, true).await?;
 
         let purpose = req.purpose;
         let sse = crate::backend::client::with_comment_events(resp.bytes_stream()).eventsource();
@@ -409,18 +443,7 @@ impl Provider for AnthropicProvider {
     }
 
     async fn complete(&self, req: TurnRequest) -> Result<String> {
-        let resp = self
-            .http
-            .post(self.url())
-            .json(&render(&req, false))
-            .send()
-            .await
-            .context("POST /v1/messages")?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("anthropic {status}: {body}"));
-        }
+        let resp = self.post(&req, false).await?;
         let body: Value = resp.json().await.context("decoding response")?;
         if let Ok(u) = serde_json::from_value::<AnthropicUsage>(body["usage"].clone()) {
             let usage = Usage {
@@ -459,8 +482,32 @@ mod tests {
             temperature: None,
             user: None,
             reason: true,
+            effort: None,
+
             purpose: crate::backend::meter::Purpose::Step,
         }
+    }
+
+    /// The level travels in `output_config.effort`, and only on a request that reasons.
+    #[test]
+    fn the_effort_goes_in_output_config() {
+        use crate::config::Effort;
+        for (level, word) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+        ] {
+            let mut r = req(vec![Message::user("hello")]);
+            r.effort = Some(level);
+            let body = render(&r, true);
+            assert_eq!(body["output_config"]["effort"], word, "{body}");
+            assert!(body.get("effort").is_none(), "{body}");
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+            r.reason = false;
+            assert!(render(&r, true).get("output_config").is_none());
+        }
+        let body = render(&req(vec![Message::user("hello")]), true);
+        assert!(body.get("output_config").is_none(), "{body}");
     }
 
     /// A temperature is sent only when one is asked for.
@@ -756,5 +803,65 @@ mod tests {
         assert_eq!(blocks[0]["text"], "look");
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["type"], "base64");
+    }
+
+    /// A server that refuses the effort field is asked again without it, once.
+    /// Later requests no longer carry it.
+    #[tokio::test]
+    async fn a_refused_effort_is_dropped_and_remembered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(at) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len: usize = text
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if n >= at + 4 + len {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let with = text.contains("output_config");
+                log.lock().unwrap().push(with);
+                let (status, body) = match with {
+                    true => (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"output_config.effort: extra inputs are not permitted"}}"#,
+                    ),
+                    false => ("200 OK", r#"{"content":[{"type":"text","text":"ok"}]}"#),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let provider = AnthropicProvider::new(base, "key").unwrap();
+        let asking = || {
+            let mut r = req(vec![Message::user("hello")]);
+            r.effort = Some(crate::config::Effort::Low);
+            r
+        };
+        assert_eq!(provider.complete(asking()).await.unwrap(), "ok");
+        assert_eq!(provider.complete(asking()).await.unwrap(), "ok");
+        assert_eq!(*seen.lock().unwrap(), vec![true, false, false]);
     }
 }

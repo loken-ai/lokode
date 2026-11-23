@@ -153,6 +153,8 @@ pub struct FileConfig {
     pub mode: Option<String>,
     /// `auto`, `native` or `envelope`.
     pub tool_protocol: Option<String>,
+    /// `low`, `medium` or `high`: how much a reasoning model is asked to think.
+    pub effort: Option<String>,
     #[serde(default)]
     pub backend: BackendSection,
     /// Other backends, by name, for the agents that name one.
@@ -526,6 +528,49 @@ impl BackendKind {
     }
 }
 
+/// How much a reasoning model is asked to think before it answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Effort {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// The word both chat APIs take for it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
+
+    /// The level a configuration file's word names, or the words that are accepted.
+    pub fn named(name: &str) -> Result<Self, String> {
+        match name {
+            "low" => Ok(Effort::Low),
+            "medium" => Ok(Effort::Medium),
+            "high" => Ok(Effort::High),
+            other => Err(format!("effort must be low, medium or high, got {other:?}")),
+        }
+    }
+}
+
+/// The level of a session: the option, else the key, else `low`.
+/// A key that names no level is refused.
+pub fn effort(cli: Option<Effort>, in_file: Option<String>) -> Result<Effort, String> {
+    match cli {
+        Some(effort) => Ok(effort),
+        None => match &in_file {
+            None => Ok(Effort::Low),
+            Some(name) => Effort::named(name),
+        },
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct McpSection {
@@ -711,6 +756,7 @@ pub fn merge(base: FileConfig, over: FileConfig) -> FileConfig {
         model: over.model.or(base.model),
         mode: over.mode.or(base.mode),
         tool_protocol: over.tool_protocol.or(base.tool_protocol),
+        effort: over.effort.or(base.effort),
         backend,
         backends: {
             let mut b = base.backends;
@@ -2107,5 +2153,32 @@ mod nearby_tests {
         assert!(!backend_is_nearby("https://gpu.example.com:8000"));
         // A name could be anywhere, so it is not taken for nearby.
         assert!(!backend_is_nearby("http://desktop:11435"));
+    }
+
+    /// The level is `low` unless a key or the option says otherwise, and the option wins.
+    #[test]
+    fn the_effort_is_low_by_default_and_the_option_wins_over_the_key() {
+        assert_eq!(Effort::default(), Effort::Low);
+        assert_eq!(effort(None, None), Ok(Effort::Low));
+        assert_eq!(effort(None, Some("high".into())), Ok(Effort::High));
+        assert_eq!(
+            effort(Some(Effort::Medium), Some("high".into())),
+            Ok(Effort::Medium)
+        );
+        assert_eq!(
+            effort(Some(Effort::Low), Some("high".into())),
+            Ok(Effort::Low)
+        );
+        assert!(effort(None, Some("max".into())).is_err());
+    }
+
+    /// The `effort` key reads from a file, and a project's key replaces the user's.
+    #[test]
+    fn the_effort_key_is_read_and_merged() {
+        let user: FileConfig = toml::from_str("effort = \"medium\"").unwrap();
+        let none: FileConfig = toml::from_str("").unwrap();
+        let project: FileConfig = toml::from_str("effort = \"high\"").unwrap();
+        assert_eq!(merge(user.clone(), none).effort.as_deref(), Some("medium"));
+        assert_eq!(merge(user, project).effort.as_deref(), Some("high"));
     }
 }

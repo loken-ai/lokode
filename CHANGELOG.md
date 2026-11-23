@@ -6,6 +6,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 
 ### Added
 
+- Backend: tell the model how hard to think with --effort or the effort key, low by default.
 - Tools: show an image to a model that sees images with read_file.
 - Tools: search the web with web_search, through searxng, brave, tavily, exa or kagi.
 - Tools: read the text of a PDF with read_file, chosen pages or all.

@@ -42,6 +42,8 @@ pub struct Delegation {
     /// The window of a model the configuration says nothing about.
     pub context_tokens: usize,
     pub max_answer_tokens: usize,
+    /// How much a reasoning model is asked to think, for the agents too.
+    pub effort: crate::config::Effort,
     pub protocol: crate::agent::protocol::SharedProtocol,
     pub grammar_enabled: bool,
     /// The session's step limit, which no agent goes past.
@@ -319,6 +321,7 @@ impl Tool for Delegate {
                 grammar_enabled: w.grammar_enabled,
                 max_steps,
                 max_answer_tokens: w.max_answer_tokens,
+                effort: w.effort,
                 protocol,
                 // On a backend of its own, a refusal of native tools drops this session to
                 // the envelope, as the main session's probe would have.

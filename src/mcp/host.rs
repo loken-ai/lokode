@@ -328,6 +328,8 @@ impl Host {
                 temperature,
                 user: None,
                 reason: false,
+                effort: None,
+
                 purpose: crate::backend::meter::Purpose::Sampling,
             })
             .await

@@ -30,6 +30,8 @@ pub struct Discovery {
     pub protocol: crate::agent::protocol::SharedProtocol,
     pub context_tokens: usize,
     pub max_answer_tokens: usize,
+    /// How much a reasoning model is asked to think.
+    pub effort: crate::config::Effort,
     /// Shared with the session.
     /// What is learned is there for the next turn and for the next process.
     pub digest: Arc<Mutex<Digest>>,
@@ -230,6 +232,7 @@ impl Discovery {
                 grammar_enabled: false,
                 max_steps: STEPS_PER_QUESTION,
                 max_answer_tokens: self.max_answer_tokens,
+                effort: self.effort,
                 protocol: self.protocol.get(),
                 allow_fallback: false,
                 shared_protocol: None,
@@ -335,6 +338,8 @@ mod tests {
             protocol: Default::default(),
             context_tokens: 8192,
             max_answer_tokens: 512,
+            effort: Default::default(),
+
             digest,
             stalls: Default::default(),
         }

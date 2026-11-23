@@ -413,6 +413,7 @@ impl Guess {
             temperature: Some(0.0),
             user: Some(format!("{}-guess", self.session)),
             reason: false,
+            effort: None,
             purpose: crate::backend::meter::Purpose::Guess,
         };
         let answer = tokio::select! {
@@ -705,6 +706,8 @@ pub struct AgentConfig {
     pub grammar_enabled: bool,
     pub max_steps: usize,
     pub max_answer_tokens: usize,
+    /// How much a reasoning model is asked to think, on every request of a turn.
+    pub effort: crate::config::Effort,
     /// How to ask for tools.
     /// Changed at most once per session, when a backend turns out not to support the native
     /// protocol.
@@ -2941,6 +2944,7 @@ impl Agent {
             temperature: Some(0.0),
             user: Some(format!("{}-review", self.session.id)),
             reason: false,
+            effort: None,
             purpose: crate::backend::meter::Purpose::Review,
         };
         let answer = tokio::select! {
@@ -3452,6 +3456,7 @@ impl Agent {
             temperature: None,
             user: Some(self.session.id.clone()),
             reason: true,
+            effort: Some(self.cfg.effort),
             purpose: crate::backend::meter::Purpose::Step,
         };
 
@@ -3595,6 +3600,7 @@ impl Agent {
                 temperature: Some(0.0),
                 user: Some(format!("{}-repair", self.session.id)),
                 reason: true,
+                effort: Some(self.cfg.effort),
                 purpose: crate::backend::meter::Purpose::Repair,
             };
             current = tokio::select! {
@@ -4006,6 +4012,7 @@ mod tests {
                 models: Default::default(),
                 model: "test".into(),
                 grammar_enabled: true,
+                effort: Default::default(),
                 max_steps: 4,
                 max_answer_tokens: 256,
                 protocol,
@@ -4793,6 +4800,7 @@ mod tests {
             max_answer_tokens: 4096,
             protocol: Default::default(),
             grammar_enabled: false,
+            effort: Default::default(),
             max_steps: 16,
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
             parallel: 2,
@@ -4885,6 +4893,7 @@ mod tests {
                     max_answer_tokens: 4096,
                     protocol: Default::default(),
                     grammar_enabled: false,
+                    effort: Default::default(),
                     max_steps: 4,
                     slots: Arc::new(tokio::sync::Semaphore::new(2)),
                     parallel: 2,
@@ -4954,6 +4963,7 @@ mod tests {
                 max_answer_tokens: 4096,
                 protocol: Default::default(),
                 grammar_enabled: false,
+                effort: Default::default(),
                 max_steps: 4,
                 slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 parallel: 2,
@@ -5124,6 +5134,7 @@ mod tests {
                 max_answer_tokens: 4096,
                 protocol: Default::default(),
                 grammar_enabled: false,
+                effort: Default::default(),
                 max_steps: 4,
                 slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 parallel: 2,
@@ -5206,6 +5217,7 @@ mod tests {
                 max_answer_tokens: 4096,
                 protocol: Default::default(),
                 grammar_enabled: false,
+                effort: Default::default(),
                 max_steps: 4,
                 slots: Arc::new(tokio::sync::Semaphore::new(1)),
                 parallel: 1,

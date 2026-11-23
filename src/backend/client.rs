@@ -753,6 +753,7 @@ impl BackendClient {
     /// Turn a neutral request into this dialect's body.
     fn render(&self, req: crate::backend::provider::TurnRequest) -> ChatCompletionRequest {
         let native = req.tools.is_some();
+        let effort = self.effort_of(&req);
         ChatCompletionRequest {
             model: req.model,
             messages: req.messages,
@@ -766,8 +767,22 @@ impl BackendClient {
             stream_options: None,
             tools: req.tools,
             tool_choice: native.then(|| "auto".to_string()),
-            reasoning_effort: (!req.reason && self.effort_supported.load(Ordering::Relaxed))
-                .then(|| "minimal".to_string()),
+            reasoning_effort: effort,
+        }
+    }
+
+    /// The `reasoning_effort` word of a request.
+    ///
+    /// A request with a level sends it.
+    /// A request without one that does not reason sends `minimal`.
+    /// Nothing is sent to a server that refused the field.
+    fn effort_of(&self, req: &crate::backend::provider::TurnRequest) -> Option<String> {
+        if !self.effort_supported.load(Ordering::Relaxed) {
+            return None;
+        }
+        match req.effort {
+            Some(effort) => Some(effort.label().to_string()),
+            None => (!req.reason).then(|| "minimal".to_string()),
         }
     }
 }
@@ -820,6 +835,46 @@ mod tests {
         assert_eq!(events, vec![("message".into(), "a\nb".into())]);
     }
 
+    /// A level of the session is sent as it is named, on every request that carries one.
+    /// A request without a level keeps its `reason` behaviour.
+    #[test]
+    fn every_level_is_sent_as_reasoning_effort() {
+        use crate::config::Effort;
+        let c = BackendClient::new("http://127.0.0.1:1");
+        let req = |reason, effort| crate::backend::provider::TurnRequest {
+            model: "m".into(),
+            messages: Vec::new(),
+            tools: None,
+            grammar: None,
+            max_tokens: 8,
+            temperature: None,
+            user: None,
+            reason,
+            effort,
+            purpose: crate::backend::meter::Purpose::Step,
+        };
+        for (level, word) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+        ] {
+            assert_eq!(
+                c.render(req(true, Some(level))).reasoning_effort.as_deref(),
+                Some(word)
+            );
+        }
+        assert_eq!(c.render(req(true, None)).reasoning_effort, None);
+        assert_eq!(
+            c.render(req(false, None)).reasoning_effort.as_deref(),
+            Some("minimal")
+        );
+        c.effort_supported.store(false, Ordering::Relaxed);
+        assert_eq!(
+            c.render(req(true, Some(Effort::High))).reasoning_effort,
+            None
+        );
+    }
+
     /// A question beside the turn asks the server for as little reasoning as it allows.
     /// The turn itself asks nothing of the kind.
     #[test]
@@ -834,6 +889,7 @@ mod tests {
             temperature: Some(0.0),
             user: None,
             reason,
+            effort: None,
             purpose: crate::backend::meter::Purpose::Step,
         };
         assert_eq!(

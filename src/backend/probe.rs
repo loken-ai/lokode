@@ -83,6 +83,7 @@ pub async fn native_tools(
         // A readiness check answers in a few tokens.
         // A reasoning model would spend them thinking.
         reason: false,
+        effort: None,
         purpose: crate::backend::meter::Purpose::Probe,
     };
     let mut stream = match backend.stream(req).await {

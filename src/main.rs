@@ -113,6 +113,10 @@ struct Cli {
     #[arg(long, value_enum)]
     tool_protocol: Option<app::ProtocolChoice>,
 
+    /// How much a reasoning model is asked to think: `low`, `medium` or `high`. `low` when not given.
+    #[arg(long, value_enum)]
+    effort: Option<config::Effort>,
+
     /// How far the commands the agent runs are confined. Linux, macOS and Windows, where only writes are
     /// confined. `workspace` when not given: writes in the project, the temporary directories and the build caches.
     #[arg(long, value_enum)]
@@ -405,6 +409,8 @@ fn resolve(cli: Cli, root: PathBuf, file: config::FileConfig) -> Result<Resolved
         },
     };
 
+    let effort = config::effort(cli.effort, file.effort.clone()).map_err(anyhow::Error::msg)?;
+
     // Settled once, before the URL is moved into the config.
     // `auto` reads the kind off the URL, so a later reader sees a decision.
     let backend_kind = cli
@@ -508,6 +514,7 @@ fn resolve(cli: Cli, root: PathBuf, file: config::FileConfig) -> Result<Resolved
             transcripts,
             resume,
             tool_protocol,
+            effort,
             backend_kind,
             warnings,
             mcp_servers: file.mcp.servers.clone(),
@@ -973,6 +980,7 @@ fn print_config(cfg: &Resolved) {
     println!("  backend-url        {}", a.backend_url);
     println!("  backend-kind       {}", a.backend_kind.label());
     println!("  tool-protocol      {:?}", a.tool_protocol);
+    println!("  effort             {}", a.effort.label());
     println!("  grammar            {}", a.grammar_enabled);
     match a.max_steps_was_set {
         true => println!("  max-steps          {}", a.max_steps),
@@ -1050,4 +1058,34 @@ fn init_logging(
 
     tracing::info!(path = %path.display(), "lokode starting");
     Ok(Some(guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effort_of(args: &[&str], key: Option<&str>) -> config::Effort {
+        let cli = Cli::parse_from(std::iter::once("lokode").chain(args.iter().copied()));
+        let file = config::FileConfig {
+            effort: key.map(str::to_string),
+            ..Default::default()
+        };
+        let root = std::env::current_dir().unwrap();
+        resolve(cli, root, file).unwrap().app.effort
+    }
+
+    /// The option wins over the key, and `low` applies when neither is given.
+    #[test]
+    fn the_effort_option_wins_over_the_key() {
+        assert_eq!(effort_of(&[], None), config::Effort::Low);
+        assert_eq!(effort_of(&[], Some("medium")), config::Effort::Medium);
+        assert_eq!(
+            effort_of(&["--effort", "high"], Some("medium")),
+            config::Effort::High
+        );
+        assert_eq!(
+            effort_of(&["--effort", "low"], Some("high")),
+            config::Effort::Low
+        );
+    }
 }

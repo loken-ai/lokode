@@ -41,6 +41,9 @@ pub struct TurnRequest {
     /// A short question beside the turn, such as a guess or a review, asks for no reasoning.
     /// Its whole budget then goes to the answer.
     pub reason: bool,
+    /// How much the model is asked to think.
+    /// `None` sends no level of its own: the request keeps its `reason` behaviour.
+    pub effort: Option<crate::config::Effort>,
     /// What the request is for, which is what its measured cost is counted against.
     pub purpose: crate::backend::meter::Purpose,
 }

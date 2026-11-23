@@ -39,6 +39,8 @@ pub struct AppConfig {
     pub transcripts: bool,
     pub resume: Option<Resume>,
     pub tool_protocol: ProtocolChoice,
+    /// How much a reasoning model is asked to think, sent with every request of a turn.
+    pub effort: crate::config::Effort,
     /// Things worth telling the user at startup, shown once the screen exists.
     pub warnings: Vec<String>,
     /// Tool servers to start, by name.

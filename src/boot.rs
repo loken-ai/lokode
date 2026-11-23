@@ -414,6 +414,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
         max_answer_tokens,
         protocol: protocol_cell.clone(),
         grammar_enabled: cfg.grammar_enabled,
+        effort: cfg.effort,
         max_steps: cfg.max_steps,
         slots: Arc::new(tokio::sync::Semaphore::new(cfg.parallel_delegates.max(1))),
         parallel: cfg.parallel_delegates.max(1),
@@ -472,6 +473,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
                 protocol: protocol_cell.clone(),
                 context_tokens,
                 max_answer_tokens,
+                effort: cfg.effort,
                 digest: digest.clone(),
                 stalls: Default::default(),
             }))
@@ -520,6 +522,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
             models: cfg.models.clone(),
             instructions,
             grammar_enabled: cfg.grammar_enabled,
+            effort: cfg.effort,
             max_steps: cfg.max_steps,
             max_answer_tokens: cfg.max_answer_tokens,
             protocol,

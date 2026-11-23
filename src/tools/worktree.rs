@@ -740,6 +740,8 @@ impl Reviewer {
             temperature: Some(0.0),
             user: Some(format!("{}-coherence", self.session)),
             reason: false,
+            effort: None,
+
             purpose: crate::backend::meter::Purpose::Review,
         };
         let answer = tokio::select! {
