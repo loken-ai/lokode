@@ -961,6 +961,14 @@ pub struct Agent {
     /// The window the history is currently sized to, so the server saying the same thing again
     /// costs nothing and saying something new is noticed.
     pub window_in_use: usize,
+    /// Whether the window of a model is the server's to say.
+    /// False when the configuration names one.
+    pub learn_window: bool,
+    /// The window the server said for the model last asked about.
+    /// It stands where the configuration says nothing.
+    pub learned_window: Option<(String, usize)>,
+    /// The model the server was last asked about, so each model is asked once.
+    pub window_asked_for: Option<String>,
     /// Steps in a row where every tool call failed and nothing was written.
     pub barren: u32,
     /// Calls that failed in this turn, however they were spread across its steps.
@@ -1259,13 +1267,47 @@ impl Agent {
         let Some(served) = self.backend.served_window() else {
             return;
         };
-        let asked = self
+        let asked = self.asked_window();
+        self.adopt_window(asked.min(served), events).await;
+    }
+
+    /// The window this session sizes the history to before the server limits it.
+    /// The configuration comes first, then what the server said for this model, then the default.
+    fn asked_window(&self) -> usize {
+        if let Some(n) = self
             .cfg
             .models
             .get(&self.cfg.model)
             .and_then(|m| m.context_tokens)
-            .unwrap_or(self.cfg.context_tokens);
-        self.adopt_window(asked.min(served), events).await;
+        {
+            return n;
+        }
+        match &self.learned_window {
+            Some((model, n)) if *model == self.cfg.model => *n,
+            _ => self.cfg.context_tokens,
+        }
+    }
+
+    /// Ask the server what window it serves for the current model, once the model has answered.
+    /// The model is loaded by then, so a server that loads on its first request can say.
+    /// A window the configuration names is never replaced.
+    /// A server that says nothing leaves the window as it is.
+    async fn learn_window(&mut self, events: &mpsc::Sender<AgentEvent>) {
+        let model = self.cfg.model.clone();
+        let named = self
+            .cfg
+            .models
+            .get(&model)
+            .is_some_and(|m| m.context_tokens.is_some());
+        if !self.learn_window || named || self.window_asked_for.as_deref() == Some(model.as_str()) {
+            return;
+        }
+        self.window_asked_for = Some(model.clone());
+        let Some(served) = self.backend.window_of(&model).await else {
+            return;
+        };
+        self.learned_window = Some((model, served));
+        self.adopt_window(served, events).await;
     }
 
     /// Size the history to `window`, and say so when it moves.
@@ -1333,13 +1375,19 @@ impl Agent {
                 let _ = reply.send(self.models_on_offer().await);
             }
             Control::SeeWindow(served) => {
-                let asked = self
+                let named = self
                     .cfg
                     .models
                     .get(&self.cfg.model)
-                    .and_then(|m| m.context_tokens)
-                    .unwrap_or(self.cfg.context_tokens);
-                self.adopt_window(asked.min(served), events).await;
+                    .is_some_and(|m| m.context_tokens.is_some());
+                if self.learn_window && !named {
+                    self.window_asked_for = Some(self.cfg.model.clone());
+                    self.learned_window = Some((self.cfg.model.clone(), served));
+                    self.adopt_window(served, events).await;
+                } else {
+                    self.adopt_window(self.asked_window().min(served), events)
+                        .await;
+                }
             }
             Control::Resume { id, reply } => {
                 let _ = reply.send(self.resume_session(&id).await);
@@ -2075,6 +2123,10 @@ impl Agent {
                         session: ledger.totals().sum(),
                     }))
                     .await;
+            }
+
+            if attempt.is_ok() {
+                self.learn_window(&events).await;
             }
 
             // A backend that will not take native tool calls says so by refusing the request.
@@ -3844,6 +3896,13 @@ mod tests {
     }
 
     async fn fake_backend(responses: Vec<String>) -> FakeBackend {
+        fake_backend_serving(responses, None).await
+    }
+
+    /// The same, listing the model with `window` in its loaded models once a chat request has
+    /// been answered, and an empty list before.
+    /// `None` lists nothing, ever.
+    async fn fake_backend_serving(responses: Vec<String>, window: Option<usize>) -> FakeBackend {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3884,7 +3943,19 @@ mod tests {
                 }
                 // The model list is asked once per model and is not part of a script: it states no
                 // window, and the queue is kept for the turns.
-                let response = if buf.starts_with(b"GET /v1/models") {
+                let response = if buf.starts_with(b"GET /api/models/loaded") {
+                    let loaded = match window {
+                        Some(n) if !recorder.lock().unwrap().is_empty() => {
+                            serde_json::json!([{"model": "test", "context_length": n}])
+                        }
+                        _ => serde_json::json!([]),
+                    };
+                    let body = serde_json::json!({ "models": loaded }).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else if buf.starts_with(b"GET /v1/models") {
                     let body = r#"{"object":"list","data":[]}"#;
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -3977,6 +4048,9 @@ mod tests {
             nudged: false,
             native_tools_shown: false,
             window_in_use: 0,
+            learn_window: false,
+            learned_window: None,
+            window_asked_for: None,
             barren: Default::default(),
             failures: Default::default(),
             from_guess: Default::default(),
@@ -6171,6 +6245,73 @@ mod tests {
         assert!(agent.session.history[0]
             .content
             .contains("You are PLANNING"));
+    }
+
+    fn one_answer() -> Vec<String> {
+        vec![sse(&[
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ])]
+    }
+
+    /// A server that loads the model on its first request lists nothing before it.
+    /// Once the model has answered, the window it is served with is asked again and taken.
+    #[tokio::test]
+    async fn a_window_unknown_at_start_is_learned_once_the_model_has_answered() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend_serving(one_answer(), Some(65_536)).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.learn_window = true;
+        agent.window_in_use = 8192;
+        let budget = agent.session.budget_chars();
+        let events = drive(&mut agent, "hello").await;
+        assert!(agent.session.budget_chars() > budget);
+        assert_eq!(
+            agent.ctx.max_output_chars,
+            crate::agent::session::tool_output_chars(65_536, 256)
+        );
+        assert_eq!(agent.window_in_use, 65_536);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Notice(s) if s.contains("65536 tokens")
+            )),
+            "the learned window was not said: {events:?}"
+        );
+    }
+
+    /// A window the configuration names is never replaced.
+    #[tokio::test]
+    async fn a_configured_window_is_kept() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend_serving(one_answer(), Some(65_536)).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.window_in_use = 8192;
+        agent.cfg.models.insert(
+            "test".into(),
+            crate::config::ModelSection {
+                context_tokens: Some(8192),
+                max_answer_tokens: None,
+            },
+        );
+        let budget = agent.session.budget_chars();
+        drive(&mut agent, "hello").await;
+        assert_eq!(agent.session.budget_chars(), budget);
+        assert_eq!(agent.window_in_use, 8192);
+    }
+
+    /// A server that never reports a window leaves the default as it is.
+    #[tokio::test]
+    async fn a_server_that_never_reports_keeps_the_default_window() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend_serving(one_answer(), None).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.learn_window = true;
+        agent.window_in_use = 8192;
+        let budget = agent.session.budget_chars();
+        drive(&mut agent, "hello").await;
+        assert_eq!(agent.session.budget_chars(), budget);
+        assert_eq!(agent.window_in_use, 8192);
     }
 
     /// A switch takes the window the configuration gives that model, and a name the backend does

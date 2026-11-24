@@ -614,6 +614,10 @@ impl crate::backend::provider::Provider for BackendClient {
         BackendClient::served_window(self)
     }
 
+    async fn window_of(&self, model: &str) -> Option<usize> {
+        crate::backend::window::of(&self.http, &self.base, model).await
+    }
+
     fn label(&self) -> &str {
         "openai-compatible"
     }

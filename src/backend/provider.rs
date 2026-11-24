@@ -106,6 +106,12 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The window the server serves `model` with, asked of it now.
+    /// `None` from a provider whose API has no way to say it.
+    async fn window_of(&self, _model: &str) -> Option<usize> {
+        None
+    }
+
     /// What the backend says it serves, for choosing one without having to know its name.
     ///
     /// A backend that does not answer is not a broken backend.
