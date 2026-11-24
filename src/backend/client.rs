@@ -70,9 +70,9 @@ pub struct BackendClient {
     /// Whether the server takes `thinking_token_budget`.
     /// Learned the way `effort_supported` is, apart from it.
     budget_supported: AtomicBool,
-    /// The widest window the server takes for the model last asked about.
-    /// Set from the model list of the server once learned.
-    served_window: std::sync::Mutex<Option<(String, usize)>>,
+    /// The model last asked about, and the widest window the server takes for it.
+    /// The window is `None` when the server's model list does not say.
+    served_window: std::sync::Mutex<Option<(String, Option<usize>)>>,
 }
 
 impl BackendClient {
@@ -123,7 +123,7 @@ impl BackendClient {
     /// Learn the widest window the server takes for `model` from its model list, once per model.
     /// A server serves each request with the window it needs up to that one.
     /// It names that window `max_model_len`.
-    /// A server that does not say leaves the window unknown.
+    /// A server that does not say leaves the window unknown, and is not asked again for `model`.
     async fn learn_window(&self, model: &str) {
         let known = self
             .served_window
@@ -140,10 +140,8 @@ impl BackendClient {
         let Ok(body) = resp.json::<serde_json::Value>().await else {
             return;
         };
-        if let Some(n) = model_window(&body, model) {
-            if let Ok(mut w) = self.served_window.lock() {
-                *w = Some((model.to_string(), n));
-            }
+        if let Ok(mut w) = self.served_window.lock() {
+            *w = Some((model.to_string(), model_window(&body, model)));
         }
     }
 
@@ -152,7 +150,7 @@ impl BackendClient {
         self.served_window
             .lock()
             .ok()
-            .and_then(|w| w.as_ref().map(|(_, n)| *n))
+            .and_then(|w| w.as_ref().and_then(|(_, n)| *n))
     }
 
     fn url(&self) -> String {
@@ -1153,6 +1151,39 @@ mod tests {
 
     use super::*;
     use reqwest::StatusCode;
+
+    /// A server whose model list gives no window for the model is asked once, not at every
+    /// request.
+    #[tokio::test]
+    async fn a_window_the_server_does_not_give_is_asked_for_once() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let mut n = 0;
+                while !String::from_utf8_lossy(&buf[..n]).contains("\r\n\r\n") {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+                let body = r#"{"object":"list","data":[{"id":"m","max_model_len":null}]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let c = BackendClient::new(base);
+        c.learn_window("m").await;
+        c.learn_window("m").await;
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert_eq!(c.served_window(), None);
+    }
 
     /// A model's own mistake is not fixed by asking again.
     #[test]
