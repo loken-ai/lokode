@@ -240,15 +240,16 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
     // Asking a cold server what window it serves means holding the model ready first.
     // None of this runs until there is a screen to say it on.
     let find_window = !cfg.context_was_set && per_model.and_then(|m| m.context_tokens).is_none();
-    let asked_answer_tokens = per_model
-        .and_then(|m| m.max_answer_tokens)
-        .unwrap_or(cfg.max_answer_tokens);
+    let stated_answer_tokens = per_model.and_then(|m| m.max_answer_tokens).or(cfg
+        .max_answer_tokens_was_set
+        .then_some(cfg.max_answer_tokens));
+    let asked_answer_tokens = stated_answer_tokens.unwrap_or(cfg.max_answer_tokens);
     // The reserve comes out of the window before anything else is budgeted.
     // A window that cannot afford the configured answer gets a shorter one.
     // The client is left with something to read with.
     let max_answer_tokens =
         crate::agent::session::answer_reserve(context_tokens, asked_answer_tokens);
-    if max_answer_tokens != asked_answer_tokens {
+    if stated_answer_tokens.is_some() && max_answer_tokens != asked_answer_tokens {
         model_notes.push(format!(
             "the window is {context_tokens} tokens, so the answer is capped at \
              {max_answer_tokens} rather than {asked_answer_tokens}"
@@ -412,6 +413,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
         models: cfg.models.clone(),
         context_tokens,
         max_answer_tokens,
+        answer_by_room: stated_answer_tokens.is_none(),
         protocol: protocol_cell.clone(),
         grammar_enabled: cfg.grammar_enabled,
         effort: cfg.effort,
@@ -473,6 +475,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
                 protocol: protocol_cell.clone(),
                 context_tokens,
                 max_answer_tokens,
+                answer_by_room: stated_answer_tokens.is_none(),
                 effort: cfg.effort,
                 digest: digest.clone(),
                 stalls: Default::default(),
@@ -528,6 +531,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
             effort: cfg.effort,
             max_steps: cfg.max_steps,
             max_answer_tokens: cfg.max_answer_tokens,
+            answer_by_room: !cfg.max_answer_tokens_was_set,
             protocol,
             allow_fallback: cfg.tool_protocol == ProtocolChoice::Auto,
             shared_protocol: Some(protocol_cell.clone()),

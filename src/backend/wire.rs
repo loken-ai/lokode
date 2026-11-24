@@ -28,6 +28,12 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// The reasoning of an assistant turn cut short, sent back with it.
+    ///
+    /// The model resumes the answer from its own reasoning.
+    /// The OpenAI-compatible dialect carries it as `reasoning_content`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// One call, as the wire carries it.
@@ -77,6 +83,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             images: Vec::new(),
+            reasoning_content: None,
         }
     }
     pub fn user(content: impl Into<String>) -> Self {
@@ -87,6 +94,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             images: Vec::new(),
+            reasoning_content: None,
         }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
@@ -97,6 +105,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: None,
             images: Vec::new(),
+            reasoning_content: None,
         }
     }
     /// An assistant turn that asked for tools to be run.
@@ -108,6 +117,7 @@ impl Message {
             tool_call_id: None,
             tool_calls: Some(calls),
             images: Vec::new(),
+            reasoning_content: None,
         }
     }
     pub fn tool(content: impl Into<String>, id: impl Into<String>) -> Self {
@@ -118,10 +128,17 @@ impl Message {
             tool_call_id: Some(id.into()),
             tool_calls: None,
             images: Vec::new(),
+            reasoning_content: None,
         }
     }
     pub fn with_images(mut self, images: Vec<Image>) -> Self {
         self.images = images;
+        self
+    }
+    /// The same turn, with the reasoning that led to it.
+    /// Empty reasoning leaves the field out.
+    pub fn with_reasoning(mut self, reasoning: &str) -> Self {
+        self.reasoning_content = (!reasoning.trim().is_empty()).then(|| reasoning.to_string());
         self
     }
 }

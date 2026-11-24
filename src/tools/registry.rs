@@ -605,6 +605,14 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether the call's arguments carry what is written into a file.
+    ///
+    /// An answer cut at the token limit leaves that content incomplete.
+    /// A call of such a tool in a cut answer is refused.
+    fn edits_files(&self) -> bool {
+        false
+    }
+
     /// Whether the tool is offered only while planning.
     fn planning_only(&self) -> bool {
         false

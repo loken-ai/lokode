@@ -24,6 +24,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Tools: tell the model which lines a write changed instead of repeating it.
 - Tools: apply an edit whose text differs from the file only by spaces, and show the closest lines of a missing one.
 - Tools: stop copying build options from the model's cargo commands into the check after a write.
+- Agent: give an answer the room the window leaves and resume one cut short.
 
 ### Fixed
 

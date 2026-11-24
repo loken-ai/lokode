@@ -878,6 +878,36 @@ mod tests {
         assert_eq!(events, vec![("message".into(), "a\nb".into())]);
     }
 
+    /// The reasoning of a turn cut short goes back with it as `reasoning_content`.
+    /// A turn without reasoning carries no such field.
+    #[test]
+    fn the_reasoning_of_a_cut_turn_is_sent_back() {
+        use crate::backend::wire::Message;
+        let c = BackendClient::new("http://127.0.0.1:1");
+        let body = serde_json::to_value(c.render(crate::backend::provider::TurnRequest {
+            model: "m".into(),
+            messages: vec![
+                Message::user("write it"),
+                Message::assistant("fn main() {").with_reasoning("I write main."),
+                Message::user("resume"),
+                Message::assistant("done").with_reasoning(" "),
+            ],
+            tools: None,
+            grammar: None,
+            max_tokens: 8,
+            temperature: None,
+            user: None,
+            reason: true,
+            effort: None,
+            purpose: crate::backend::meter::Purpose::Step,
+        }))
+        .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["content"], "fn main() {");
+        assert_eq!(messages[1]["reasoning_content"], "I write main.");
+        assert!(messages[3].get("reasoning_content").is_none(), "{body}");
+    }
+
     /// A level of the session is sent as it is named, on every request that carries one.
     /// A request without a level keeps its `reason` behaviour.
     #[test]

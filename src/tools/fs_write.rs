@@ -156,6 +156,9 @@ impl Tool for WriteFile {
     fn mutates(&self) -> bool {
         true
     }
+    fn edits_files(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Create a file, or replace one whole. Everything not in `content` is gone: to \
          change part of a file that already exists, use edit_file or edit_lines. With \
@@ -272,6 +275,9 @@ impl Tool for EditFile {
     fn mutates(&self) -> bool {
         true
     }
+    fn edits_files(&self) -> bool {
+        true
+    }
     fn description(&self) -> &str {
         "Replace a unique substring in a file. Fails if old_string is not found or is ambiguous. \
          When `replace_all` is true, replace every exact occurrence."
@@ -377,6 +383,9 @@ impl Tool for EditLines {
         "edit_lines"
     }
     fn mutates(&self) -> bool {
+        true
+    }
+    fn edits_files(&self) -> bool {
         true
     }
     fn description(&self) -> &str {
@@ -520,6 +529,9 @@ impl Tool for ApplyPatch {
         "apply_patch"
     }
     fn mutates(&self) -> bool {
+        true
+    }
+    fn edits_files(&self) -> bool {
         true
     }
     fn description(&self) -> &str {

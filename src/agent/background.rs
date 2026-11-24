@@ -30,6 +30,8 @@ pub struct Discovery {
     pub protocol: crate::agent::protocol::SharedProtocol,
     pub context_tokens: usize,
     pub max_answer_tokens: usize,
+    /// Whether an answer may take the room the prompt leaves in the window.
+    pub answer_by_room: bool,
     /// How much a reasoning model is asked to think.
     pub effort: crate::config::Effort,
     /// Shared with the session.
@@ -235,6 +237,7 @@ impl Discovery {
                 grammar_enabled: false,
                 max_steps: STEPS_PER_QUESTION,
                 max_answer_tokens: self.max_answer_tokens,
+                answer_by_room: self.answer_by_room,
                 effort: self.effort,
                 protocol: self.protocol.get(),
                 allow_fallback: false,
@@ -341,6 +344,7 @@ mod tests {
             protocol: Default::default(),
             context_tokens: 8192,
             max_answer_tokens: 512,
+            answer_by_room: false,
             effort: Default::default(),
 
             digest,

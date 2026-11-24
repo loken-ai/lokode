@@ -33,6 +33,9 @@ pub struct AppConfig {
     pub max_steps_was_set: bool,
     pub context_tokens: usize,
     pub max_answer_tokens: usize,
+    /// Whether the most tokens of one answer was stated.
+    /// Otherwise an answer may take the room the prompt leaves in the window.
+    pub max_answer_tokens_was_set: bool,
     /// Hosts `web_fetch` may reach even though they resolve to a private address.
     pub allow_hosts: HashSet<String>,
     /// Whether to record this session to disk.

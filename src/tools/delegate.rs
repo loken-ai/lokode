@@ -42,6 +42,8 @@ pub struct Delegation {
     /// The window of a model the configuration says nothing about.
     pub context_tokens: usize,
     pub max_answer_tokens: usize,
+    /// Whether an agent's answer may take the room its prompt leaves in the window.
+    pub answer_by_room: bool,
     /// How much a reasoning model is asked to think, for the agents too.
     pub effort: crate::config::Effort,
     pub protocol: crate::agent::protocol::SharedProtocol,
@@ -324,6 +326,7 @@ impl Tool for Delegate {
                 grammar_enabled: w.grammar_enabled,
                 max_steps,
                 max_answer_tokens: w.max_answer_tokens,
+                answer_by_room: w.answer_by_room,
                 effort: w.effort,
                 protocol,
                 // On a backend of its own, a refusal of native tools drops this session to

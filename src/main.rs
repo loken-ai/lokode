@@ -26,7 +26,8 @@ mod default {
     /// A backend whose model list states a smaller widest window for the model wins.
     pub const CONTEXT_TOKENS: usize = 131_072;
 
-    /// What to reserve for one answer, capped at half the window in force.
+    /// What the history leaves free for one answer when `max-answer-tokens` is unset.
+    /// Capped at half the window in force.
     pub const MAX_ANSWER_TOKENS: usize = 4096;
 }
 
@@ -75,7 +76,9 @@ struct Cli {
     #[arg(long)]
     context_tokens: Option<usize>,
 
-    /// Tokens held back from the window for the answer.
+    /// The most tokens one answer may take.
+    ///
+    /// Unset, an answer may take the room the prompt leaves in the context window.
     #[arg(long)]
     max_answer_tokens: Option<usize>,
 
@@ -506,6 +509,10 @@ fn resolve(cli: Cli, root: PathBuf, file: config::FileConfig) -> Result<Resolved
                 .context_tokens
                 .or(file.limits.context_tokens)
                 .unwrap_or(default::CONTEXT_TOKENS),
+            max_answer_tokens_was_set: cli
+                .max_answer_tokens
+                .or(file.limits.max_answer_tokens)
+                .is_some(),
             max_answer_tokens: cli
                 .max_answer_tokens
                 .or(file.limits.max_answer_tokens)
@@ -987,7 +994,10 @@ fn print_config(cfg: &Resolved) {
         false => println!("  max-steps          unset: a turn ends by its progress"),
     }
     println!("  context-tokens     {}", a.context_tokens);
-    println!("  max-answer-tokens  {}", a.max_answer_tokens);
+    match a.max_answer_tokens_was_set {
+        true => println!("  max-answer-tokens  {}", a.max_answer_tokens),
+        false => println!("  max-answer-tokens  unset: an answer takes the room the window leaves"),
+    }
     println!("  transcripts        {}", a.transcripts);
     println!(
         "  sandbox            {}",

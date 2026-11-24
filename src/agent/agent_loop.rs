@@ -653,13 +653,65 @@ const UNREAD_CALL: &str = "The tool call you wrote is in your answer as text, wh
                            read as a call, so nothing was run. Make the call again as a tool \
                            call.";
 
-/// What the model is told when its answer was cut at the token limit with no call in it.
-const CUT_ANSWER: &str = "Your answer was cut at the token limit, so nothing in it was \
-                          carried out. Do not write a file's content in your answer. Change an \
-                          existing file with edit_file or edit_lines, a few lines at a time. \
-                          Write a new file with write_file, a long one in several calls: \
-                          the first part, then each next part with append true. Keep the \
-                          answer short.";
+/// How many times in a row the model is asked to resume an answer cut short.
+const RESUMED_AT_MOST: usize = 3;
+
+/// What every request to resume says, whatever cut the answer short.
+const RESUME_INSTRUCTION: &str = "Resume directly: no apology, no recap of what you were \
+                                  doing. Pick up mid-thought if that is where the cut \
+                                  happened. Break remaining work into smaller pieces.";
+
+/// How a request to resume names an answer cut at the token limit.
+const CUT_LEAD: &str = "Output token limit hit.";
+
+/// How a request to resume names an answer with neither text nor a call.
+const EMPTY_LEAD: &str = "Your answer was empty.";
+
+/// The most characters of the cut answer's end a request to resume quotes.
+const RESUME_TAIL_CHARS: usize = 1200;
+
+/// The tag that fences the quoted end of a cut answer.
+const SUFFIX_TAG: &str = "previous_response_suffix";
+
+/// What a call that writes files is answered when its answer was cut at the token limit.
+const CUT_WRITE_REFUSED: &str = "Your previous response was truncated due to max_tokens limit, \
+                                 which produced incomplete file content. The tool call has \
+                                 been rejected to prevent writing truncated content to the \
+                                 file. You MUST split the content into smaller parts: first \
+                                 write_file with a skeleton/partial content, then use \
+                                 edit_file to add the remaining sections incrementally. Do \
+                                 NOT retry with the same large content.";
+
+/// The request to resume an answer cut short.
+///
+/// `lead` names the cause.
+/// The end of the answer so far is quoted, so the model goes on after it without repeating it.
+fn resume_request(lead: &str, answer: &str) -> String {
+    if answer.trim().is_empty() {
+        return format!("{lead} {RESUME_INSTRUCTION}");
+    }
+    let from = answer
+        .char_indices()
+        .rev()
+        .nth(RESUME_TAIL_CHARS - 1)
+        .map_or(0, |(at, _)| at);
+    // A tag inside the quote would close the fence early.
+    let tail = answer[from..]
+        .replace(
+            &format!("</{SUFFIX_TAG}>"),
+            &format!("<\u{200b}/{SUFFIX_TAG}>"),
+        )
+        .replace(
+            &format!("<{SUFFIX_TAG}>"),
+            &format!("<\u{200b}{SUFFIX_TAG}>"),
+        );
+    format!(
+        "{lead} {RESUME_INSTRUCTION}\n\nThe previous assistant response ended with this exact \
+         suffix. Do not repeat any line, table row, code line, or prose that already appears in \
+         it; output only text that comes after this suffix:\n\n<{SUFFIX_TAG}>\n{tail}\n\
+         </{SUFFIX_TAG}>"
+    )
+}
 
 /// How the model is told to change files, so that no answer has to hold a whole file.
 const EDIT_IN_PLACE: &str = "An answer is cut at its token limit. Change an existing file \
@@ -677,6 +729,8 @@ struct Completion {
     /// `"length"` means the answer was cut off rather than finished.
     finish_reason: Option<String>,
     usage: Option<Usage>,
+    /// The most tokens the answer was allowed.
+    limit: usize,
 }
 
 pub struct AgentConfig {
@@ -707,6 +761,12 @@ pub struct AgentConfig {
     pub grammar_enabled: bool,
     pub max_steps: usize,
     pub max_answer_tokens: usize,
+    /// Whether an answer may take the room the prompt leaves in the window.
+    ///
+    /// True when nobody stated `max_answer_tokens`.
+    /// `max_answer_tokens` is then the least room the history leaves an answer.
+    /// A value stated for the model in `models` is a statement too.
+    pub answer_by_room: bool,
     /// How much a reasoning model is asked to think, on every request of a turn.
     pub effort: crate::config::Effort,
     /// How to ask for tools.
@@ -762,12 +822,15 @@ pub struct TurnTally {
     pub turn_end: Option<Vec<crate::agent::hooks::Ran>>,
     /// Whether the model was asked to make again a call it left in its reasoning.
     pub restated: bool,
-    /// Whether the model was asked to carry out what an answer cut at the token limit held.
-    pub cut_resumed: bool,
+    /// Whether an answer of the turn was cut at the token limit.
+    pub cut: bool,
+    /// How many times in a row the model was asked to resume an answer cut short.
+    /// Back to 0 after a step whose calls ran.
+    pub resumed: usize,
     /// How many times the model was asked again for a tool call it wrote as text.
     pub unread_calls: usize,
     /// How many times in a row the turn went on because the model said it speaks next.
-    /// Back to 0 after a step that calls a tool.
+    /// Back to 0 after a step whose calls ran.
     pub continued: usize,
     /// How many steps the turn took to its first change, once it has made one.
     pub first_change: Option<usize>,
@@ -1290,6 +1353,39 @@ impl Agent {
             Some((model, n)) if *model == self.cfg.model => *n,
             _ => self.cfg.context_tokens,
         }
+    }
+
+    /// The window the history is sized to, or the one it is about to be sized to.
+    fn window_in_force(&self) -> usize {
+        match self.window_in_use {
+            0 => self.asked_window(),
+            n => n,
+        }
+    }
+
+    /// What a person stated one answer of the current model may take.
+    /// A value stated for the model comes first.
+    fn stated_answer_tokens(&self) -> Option<usize> {
+        self.cfg
+            .models
+            .get(&self.cfg.model)
+            .and_then(|m| m.max_answer_tokens)
+            .or((!self.cfg.answer_by_room).then_some(self.cfg.max_answer_tokens))
+    }
+
+    /// The most tokens the next answer may take.
+    ///
+    /// The room the prompt leaves in the window, `extra_chars` sent beside the history counted
+    /// as prompt.
+    /// At most the stated value, when a person stated one.
+    fn answer_tokens(&self, extra_chars: usize) -> usize {
+        let window = self.window_in_force();
+        let asked = self
+            .stated_answer_tokens()
+            .unwrap_or(self.cfg.max_answer_tokens);
+        let reserve = crate::agent::session::answer_reserve(window, asked);
+        let room = self.session.answer_room(window, extra_chars, reserve);
+        self.stated_answer_tokens().map_or(room, |n| n.min(room))
     }
 
     /// Ask the server what window it serves for the current model, once the model has answered.
@@ -2174,9 +2270,11 @@ impl Agent {
             // call the model wrote badly.
             // It is asked for again, up to the repair bound, and the session stays native.
             // Past the bound the session falls back as when nothing had shown it.
+            // An answer cut at the token limit is resumed instead.
             let unread_call = self.cfg.protocol == ToolProtocol::Native
                 && (step == 0 || self.this_turn.unread_calls > 0)
                 && matches!(&attempt, Ok(c) if c.calls.is_empty()
+                    && c.finish_reason.as_deref() != Some("length")
                     && calls_a_tool_in_prose(&self.registry, &c.text));
             let ask_again = unread_call
                 && self.native_tools_shown
@@ -2261,18 +2359,29 @@ impl Agent {
                 completion_tokens = completion.usage.map(|u| u.completion_tokens),
                 "model responded"
             );
-            if completion.finish_reason.as_deref() == Some("length") {
-                tracing::warn!("answer truncated by the token limit");
-                let _ = events
-                    .send(AgentEvent::Notice(
-                        "the answer hit the token limit and was cut off; \
-                         raise --max-answer-tokens if this repeats"
-                            .into(),
-                    ))
-                    .await;
+            let cut = completion.finish_reason.as_deref() == Some("length");
+            if cut {
+                tracing::warn!(
+                    limit = completion.limit,
+                    "answer truncated by the token limit"
+                );
+                self.this_turn.cut = true;
+                let said = match self.stated_answer_tokens() {
+                    Some(_) => format!(
+                        "the answer hit the token limit of {} and was cut off; raise \
+                         --max-answer-tokens if this repeats",
+                        completion.limit
+                    ),
+                    None => format!(
+                        "the answer filled the {} tokens the window leaves and was cut off",
+                        completion.limit
+                    ),
+                };
+                let _ = events.send(AgentEvent::Notice(said)).await;
             }
 
             let raw = completion.text.clone();
+            let reasoning = completion.reasoning.clone();
             let turn = match self
                 .read_turn(completion, &turn_schema, &validator, &cancel, &events)
                 .await
@@ -2315,39 +2424,16 @@ impl Agent {
                 }
             }
 
-            self.record_assistant_turn(&turn)?;
+            // A call left in the reasoning that could not be read is asked for again, once.
+            let restate = turn.calls.is_empty() && turn.stranded && !self.this_turn.restated;
+            // An answer with neither text nor a call stopped short as a cut one did.
+            let empty = turn.calls.is_empty() && turn.text.trim().is_empty() && !restate;
+            // The reasoning of an answer cut short goes back with it, for the model to resume from.
+            let reasoning = (cut || empty).then_some(reasoning.as_str());
+            self.record_assistant_turn(&turn, reasoning)?;
 
             if turn.calls.is_empty() {
-                // An answer cut at the token limit carried nothing out.
-                // The model is asked once to do the work with its tools, and a second cut ends the
-                // turn as a failure.
-                if record.after.finish_reason.as_deref() == Some("length") {
-                    if self.this_turn.cut_resumed {
-                        self.close_step(record);
-                        self.stop_on_steps(
-                            &events,
-                            format!(
-                                "stopped after {} steps: the answer was cut at the token limit \
-                                 again",
-                                step + 1
-                            ),
-                        )
-                        .await;
-                        return Ok(());
-                    }
-                    self.this_turn.cut_resumed = true;
-                    let _ = events
-                        .send(AgentEvent::Notice(
-                            "asking the model to carry out with its tools what the cut answer held"
-                                .into(),
-                        ))
-                        .await;
-                    self.session.push(Message::user(CUT_ANSWER));
-                    self.close_step(record);
-                    continue;
-                }
-                // A call left in the reasoning that could not be read is asked for again, once.
-                if turn.stranded && !self.this_turn.restated {
+                if restate {
                     self.this_turn.restated = true;
                     let _ = events
                         .send(AgentEvent::Notice(
@@ -2357,6 +2443,40 @@ impl Agent {
                         ))
                         .await;
                     self.session.push(Message::user(RESTATE_CALL));
+                    self.close_step(record);
+                    continue;
+                }
+                // An answer cut short stays in the history, and the model is asked to resume it.
+                // The turn stops when it is cut short again after the last request to resume.
+                if cut || empty {
+                    let what = match cut {
+                        true => "the answer was cut at the token limit",
+                        false => "the answer was empty",
+                    };
+                    if self.this_turn.resumed >= RESUMED_AT_MOST {
+                        self.close_step(record);
+                        self.stop_on_steps(
+                            &events,
+                            format!(
+                                "stopped after {} steps: {what} again after {RESUMED_AT_MOST} \
+                                 requests to resume",
+                                step + 1
+                            ),
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    self.this_turn.resumed += 1;
+                    let _ = events
+                        .send(AgentEvent::Notice(format!(
+                            "{what}; asking the model to resume where it stopped ({} of \
+                             {RESUMED_AT_MOST})",
+                            self.this_turn.resumed
+                        )))
+                        .await;
+                    let lead = if cut { CUT_LEAD } else { EMPTY_LEAD };
+                    self.session
+                        .push(Message::user(resume_request(lead, &turn.text)));
                     self.close_step(record);
                     continue;
                 }
@@ -2428,7 +2548,8 @@ impl Agent {
                 return Ok(());
             }
             record.after.tools = turn.calls.iter().map(|c| c.name.clone()).collect();
-            self.this_turn.continued = 0;
+            // Whether a call of this step ran.
+            let mut calls_ran = false;
 
             // Whether this step got anywhere.
             // A call that failed learned nothing, and a call already answered this turn learned
@@ -2539,6 +2660,16 @@ impl Agent {
                         )));
                         continue;
                     }
+                    // The content of a write in a cut answer is incomplete.
+                    if cut
+                        && self
+                            .registry
+                            .get(&call.name)
+                            .is_some_and(|t| t.edits_files())
+                    {
+                        plan.push(Err((ToolOutput::err(CUT_WRITE_REFUSED), Origin::Withheld)));
+                        continue;
+                    }
                     if let Some(why) = self.whole_rewrite_after_cut(call) {
                         plan.push(Err((ToolOutput::err(why), Origin::Withheld)));
                         continue;
@@ -2559,6 +2690,7 @@ impl Agent {
                         plan.push(Ok(fresh.len() - 1));
                     }
                 }
+                calls_ran |= !fresh.is_empty();
                 let ran_at = std::time::Instant::now();
                 let ran = futures::future::join_all(fresh.iter().map(|call| async {
                     let started = std::time::Instant::now();
@@ -2689,6 +2821,10 @@ impl Agent {
                     }
                 }
             }
+            if calls_ran {
+                self.this_turn.continued = 0;
+                self.this_turn.resumed = 0;
+            }
             if called > 0 && called == fruitless {
                 self.barren += 1;
             } else {
@@ -2777,7 +2913,7 @@ impl Agent {
     /// An existing file changes by edits from then on.
     fn whole_rewrite_after_cut(&self, call: &ResolvedCall) -> Option<String> {
         let appends = call.arguments.get("append").and_then(|v| v.as_bool()) == Some(true);
-        if !self.this_turn.cut_resumed || call.name != "write_file" || appends {
+        if !self.this_turn.cut || call.name != "write_file" || appends {
             return None;
         }
         let path = call.arguments.get("path")?.as_str()?;
@@ -3144,8 +3280,7 @@ impl Agent {
 
     /// Whether the model speaks after `answer`, its answer to `asked` that called no tool.
     ///
-    /// An empty answer goes on without asking.
-    /// Any other answer is asked about with [`speaker::request`].
+    /// The answer is asked about with [`speaker::request`].
     /// The turn goes on at most [`speaker::CONTINUED_AT_MOST`] times in a row.
     /// A backend that declares no such check, a backend failure, an interruption and a check
     /// that fails all end the turn.
@@ -3171,41 +3306,37 @@ impl Agent {
                 .await;
             return false;
         }
-        let said = if answer.trim().is_empty() {
-            "the answer was empty".to_string()
-        } else {
-            let req = speaker::request(
-                self.cfg.model.clone(),
-                asked,
-                answer,
-                self.cfg.grammar_enabled && caps.grammar,
-                &self.session.id,
-            );
-            let _ = events.send(AgentEvent::Phase(Phase::Waiting)).await;
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return false,
-                r = self.backend.complete(req) => r,
-            };
-            match reply.and_then(|r| speaker::read(&r)) {
-                Ok(speaker::Speaker::Model) => "the answer says the model has more to do".into(),
-                Ok(speaker::Speaker::User) => return false,
-                Err(e) => {
-                    tracing::warn!(why = %format!("{e:#}"), "the next speaker check failed");
-                    let _ = events
-                        .send(AgentEvent::Notice(format!(
-                            "could not tell whether the model has more to do ({e:#}); the \
-                             turn ends"
-                        )))
-                        .await;
-                    return false;
-                }
-            }
+        let req = speaker::request(
+            self.cfg.model.clone(),
+            asked,
+            answer,
+            self.cfg.grammar_enabled && caps.grammar,
+            &self.session.id,
+        );
+        let _ = events.send(AgentEvent::Phase(Phase::Waiting)).await;
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return false,
+            r = self.backend.complete(req) => r,
         };
+        match reply.and_then(|r| speaker::read(&r)) {
+            Ok(speaker::Speaker::Model) => {}
+            Ok(speaker::Speaker::User) => return false,
+            Err(e) => {
+                tracing::warn!(why = %format!("{e:#}"), "the next speaker check failed");
+                let _ = events
+                    .send(AgentEvent::Notice(format!(
+                        "could not tell whether the model has more to do ({e:#}); the turn \
+                         ends"
+                    )))
+                    .await;
+                return false;
+            }
+        }
         self.this_turn.continued += 1;
         let _ = events
             .send(AgentEvent::Notice(format!(
-                "{said}; asking it to continue ({} of {})",
+                "the answer says the model has more to do; asking it to continue ({} of {})",
                 self.this_turn.continued,
                 speaker::CONTINUED_AT_MOST
             )))
@@ -3521,8 +3652,10 @@ impl Agent {
     /// otherwise.
     /// Recording it in the other one's shape is how a model ends up unable to see what it just
     /// asked for.
-    fn record_assistant_turn(&mut self, turn: &ModelTurn) -> Result<()> {
-        match self.cfg.protocol {
+    ///
+    /// `reasoning` goes with the turn when it is given.
+    fn record_assistant_turn(&mut self, turn: &ModelTurn, reasoning: Option<&str>) -> Result<()> {
+        let message = match self.cfg.protocol {
             ToolProtocol::Native if !turn.calls.is_empty() => {
                 let calls = turn
                     .calls
@@ -3537,12 +3670,9 @@ impl Agent {
                         },
                     })
                     .collect();
-                self.session
-                    .push(Message::assistant_calling(turn.text.clone(), calls));
+                Message::assistant_calling(turn.text.clone(), calls)
             }
-            ToolProtocol::Native => {
-                self.session.push(Message::assistant(turn.text.clone()));
-            }
+            ToolProtocol::Native => Message::assistant(turn.text.clone()),
             ToolProtocol::Envelope => {
                 let serialised = serde_json::to_string(&serde_json::json!({
                     "assistant_text": turn.text,
@@ -3551,9 +3681,11 @@ impl Agent {
                         "arguments": c.arguments,
                     })).collect::<Vec<_>>(),
                 }))?;
-                self.session.push(Message::assistant(serialised));
+                Message::assistant(serialised)
             }
-        }
+        };
+        self.session
+            .push(message.with_reasoning(reasoning.unwrap_or_default()));
         Ok(())
     }
 
@@ -3580,12 +3712,18 @@ impl Agent {
             _ => None,
         };
 
+        let tools = native.then(|| tool_specs(&self.registry, self.cfg.mode == Mode::Plan));
+        // The tool definitions are read as part of the prompt.
+        let tool_chars = tools
+            .as_ref()
+            .map_or(0, |t| serde_json::to_string(t).map_or(0, |j| j.len()));
+        let limit = self.answer_tokens(tool_chars);
         let req = TurnRequest {
             model: self.cfg.model.clone(),
             messages: self.session.history.clone(),
-            tools: native.then(|| tool_specs(&self.registry, self.cfg.mode == Mode::Plan)),
+            tools,
             grammar,
-            max_tokens: self.cfg.max_answer_tokens as u32,
+            max_tokens: u32::try_from(limit).unwrap_or(u32::MAX),
             // The model's own sampling, as the server applies it when none is asked for.
             temperature: None,
             user: Some(self.session.id.clone()),
@@ -3600,7 +3738,10 @@ impl Agent {
             r = self.backend.stream(req) => r?,
         };
 
-        let mut out = Completion::default();
+        let mut out = Completion {
+            limit,
+            ..Default::default()
+        };
         // Said once each: the phase is what the status line holds until the next one, not a line
         // per token.
         let (mut answering, mut thinking) = (false, false);
@@ -4207,6 +4348,7 @@ mod tests {
                 effort: Default::default(),
                 max_steps: 4,
                 max_answer_tokens: 256,
+                answer_by_room: false,
                 protocol,
                 allow_fallback: true,
                 shared_protocol: None,
@@ -4696,46 +4838,197 @@ mod tests {
         assert_eq!(order.first(), Some(&"first token"), "{order:?}");
     }
 
-    /// An answer cut at the token limit with no call in it is followed by a request to do the
-    /// work with the tools.
-    /// A second cut ends the turn as stopped.
-    #[tokio::test]
-    async fn an_answer_cut_at_the_limit_is_followed_up() {
-        let cut = sse(&[
-            r#"{"choices":[{"delta":{"content":"Here is the file:\nfn main() {"}}]}"#,
+    /// An answer cut at the token limit, with its reasoning.
+    fn cut_step(text: &str, reasoning: &str) -> String {
+        let thought = serde_json::json!({"choices": [{"delta": {"reasoning_content": reasoning}}]})
+            .to_string();
+        let said = serde_json::json!({"choices": [{"delta": {"content": text}}]}).to_string();
+        sse(&[
+            &thought,
+            &said,
             r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
-        ]);
+        ])
+    }
+
+    /// The requests to resume of a turn, by their count.
+    fn resume_counts(events: &[AgentEvent]) -> Vec<String> {
+        notices(events)
+            .iter()
+            .filter_map(|n| n.split("resume where it stopped ").nth(1))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A cut answer stays in the history with its reasoning, and the model is asked to resume
+    /// it where it stopped.
+    /// Nobody is asked who speaks next after a cut.
+    #[tokio::test]
+    async fn a_cut_answer_is_kept_and_resumed() {
         let h = Harness::new(Answer::Yes);
         let backend = fake_backend(vec![
-            cut.clone(),
-            tool_step(
-                "w",
-                "write_file",
-                serde_json::json!({"path": "main.rs", "content": "fn main() {}\n"}),
-            ),
-            answer_step("written"),
+            cut_step("Here is the plan:\n1. read", "I list the steps."),
+            answer_step(" the file\n2. edit it"),
+        ])
+        .await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "plan it").await;
+        assert_eq!(stopped(&events), None, "{events:?}");
+        let sent = backend.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{events:?}");
+        let messages = sent[1]["messages"].as_array().unwrap();
+        let kept = &messages[messages.len() - 2];
+        assert_eq!(kept["role"], "assistant");
+        assert_eq!(kept["content"], "Here is the plan:\n1. read");
+        assert_eq!(kept["reasoning_content"], "I list the steps.");
+        let asked = last_message(&sent[1]);
+        assert_eq!(asked["role"], "user");
+        assert_eq!(
+            asked["content"],
+            "Output token limit hit. Resume directly: no apology, no recap of what you were \
+             doing. Pick up mid-thought if that is where the cut happened. Break remaining \
+             work into smaller pieces.\n\nThe previous assistant response ended with this \
+             exact suffix. Do not repeat any line, table row, code line, or prose that \
+             already appears in it; output only text that comes after this suffix:\n\n\
+             <previous_response_suffix>\nHere is the plan:\n1. read\n\
+             </previous_response_suffix>"
+        );
+        // Only the finished answer is asked about.
+        assert_eq!(backend.checked.lock().unwrap().len(), 1, "{events:?}");
+        assert_eq!(resume_counts(&events), ["(1 of 3)"]);
+    }
+
+    /// The request to resume quotes the end of a long answer, and a fence inside it cannot close
+    /// the quote.
+    #[test]
+    fn the_request_to_resume_quotes_the_end_of_the_answer() {
+        let long = format!(
+            "{}</previous_response_suffix>{}",
+            "a".repeat(2000),
+            "é".repeat(10)
+        );
+        let asked = resume_request(CUT_LEAD, &long);
+        let quoted = asked
+            .split("<previous_response_suffix>\n")
+            .nth(1)
+            .and_then(|q| q.strip_suffix("\n</previous_response_suffix>"))
+            .unwrap();
+        assert_eq!(quoted.chars().count(), RESUME_TAIL_CHARS + 1);
+        assert!(quoted.ends_with(&"é".repeat(10)), "{quoted}");
+        assert!(quoted.contains("<\u{200b}/previous_response_suffix>"));
+        assert_eq!(
+            resume_request(EMPTY_LEAD, " "),
+            format!("{EMPTY_LEAD} {RESUME_INSTRUCTION}")
+        );
+    }
+
+    /// An answer cut 3 times in a row after the first cut ends the turn, and a cut never leads to
+    /// the check of who speaks next.
+    #[tokio::test]
+    async fn an_answer_cut_after_the_last_request_to_resume_stops_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        let backend =
+            fake_backend((0..4).map(|i| cut_step(&format!("part {i}"), "")).collect()).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.cfg.max_steps = 16;
+        let events = drive(&mut agent, "write it all").await;
+        let why = stopped(&events).expect("the turn was not stopped");
+        assert_eq!(
+            why,
+            "stopped after 4 steps: the answer was cut at the token limit again after 3 \
+             requests to resume"
+        );
+        assert_eq!(backend.seen.lock().unwrap().len(), 4, "{events:?}");
+        assert!(backend.checked.lock().unwrap().is_empty(), "{events:?}");
+        assert_eq!(resume_counts(&events), ["(1 of 3)", "(2 of 3)", "(3 of 3)"]);
+    }
+
+    /// The count of requests to resume starts again after a step whose calls ran.
+    #[tokio::test]
+    async fn the_requests_to_resume_are_counted_from_the_last_call_that_ran() {
+        let h = Harness::new(Answer::Yes);
+        let mut script: Vec<String> = (0..3).map(|i| cut_step(&format!("a{i}"), "")).collect();
+        script.push(tool_step("l", "list_dir", serde_json::json!({"path": "."})));
+        script.extend((0..3).map(|i| cut_step(&format!("b{i}"), "")));
+        script.push(answer_step("done"));
+        let backend = fake_backend(script).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.cfg.max_steps = 16;
+        let events = drive(&mut agent, "look and write").await;
+        assert_eq!(stopped(&events), None, "{events:?}");
+        assert_eq!(backend.seen.lock().unwrap().len(), 8, "{events:?}");
+        assert_eq!(
+            resume_counts(&events),
+            ["(1 of 3)", "(2 of 3)", "(3 of 3)", "(1 of 3)", "(2 of 3)", "(3 of 3)"]
+        );
+    }
+
+    /// A call that writes a file in a cut answer is refused with the way to split the content.
+    /// The other calls of the answer run.
+    #[tokio::test]
+    async fn a_write_in_a_cut_answer_is_refused_with_the_way_to_split_it() {
+        let h = Harness::new(Answer::Yes);
+        let calls = serde_json::json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "l", "function": {"name": "list_dir",
+                "arguments": r#"{"path": "."}"#}},
+            {"index": 1, "id": "w", "function": {"name": "write_file",
+                "arguments": r#"{"path": "main.rs", "content": "fn main() {"#}},
+        ]}}]})
+        .to_string();
+        let backend = fake_backend(vec![
+            sse(&[
+                &calls,
+                r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            ]),
+            answer_step("done"),
         ])
         .await;
         let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
         let events = drive(&mut agent, "write main.rs").await;
-        assert_eq!(stopped(&events), None, "{events:?}");
-        assert!(h.root.join("main.rs").exists());
-        {
-            let sent = backend.seen.lock().unwrap();
-            assert_eq!(sent.len(), 3);
-            let last = sent[1]["messages"].as_array().unwrap().last().unwrap();
-            assert_eq!(last["content"], CUT_ANSWER);
-        }
+        assert!(!h.root.join("main.rs").exists());
+        let sent = backend.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{events:?}");
+        let messages = sent[1]["messages"].as_array().unwrap();
+        let results: Vec<&str> = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(results.len(), 2, "{messages:?}");
+        assert!(!results[0].starts_with("[error]"), "{results:?}");
+        assert_eq!(results[1], format!("[error] {CUT_WRITE_REFUSED}"));
+        assert!(results[1].contains("You MUST split the content into smaller parts"));
+        assert!(resume_counts(&events).is_empty(), "{events:?}");
+    }
 
+    /// An answer takes the room the prompt leaves in the window.
+    /// A stated value is the most it takes, whether stated for every model or for this one.
+    #[tokio::test]
+    async fn an_answer_takes_the_room_the_window_leaves_unless_a_limit_is_stated() {
         let h = Harness::new(Answer::Yes);
-        let backend = fake_backend(vec![cut.clone(), cut]).await;
-        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
-        let events = drive(&mut agent, "write main.rs").await;
-        let why = stopped(&events).expect("the turn was not stopped");
-        assert!(
-            why.starts_with("stopped after 2 steps: the answer was cut"),
-            "{why}"
+        let backend =
+            fake_backend(vec![answer_step("a"), answer_step("b"), answer_step("c")]).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.cfg.answer_by_room = true;
+        drive(&mut agent, "one").await;
+        agent.cfg.answer_by_room = false;
+        drive(&mut agent, "two").await;
+        agent.cfg.answer_by_room = true;
+        agent.cfg.models.insert(
+            "test".into(),
+            crate::config::ModelSection {
+                context_tokens: None,
+                max_answer_tokens: Some(300),
+            },
         );
+        drive(&mut agent, "three").await;
+        let sent = backend.seen.lock().unwrap();
+        let room = sent[0]["max_tokens"].as_u64().unwrap() as usize;
+        let prompt = serde_json::to_string(&sent[0]["messages"]).unwrap().len()
+            + serde_json::to_string(&sent[0]["tools"]).unwrap().len();
+        // The window less the prompt at 4 characters a token, with a margin.
+        assert!(room > 4096 && room + prompt / 4 < 8192, "{room} {prompt}");
+        assert_eq!(sent[1]["max_tokens"], 256);
+        assert_eq!(sent[2]["max_tokens"], 300);
     }
 
     /// The notices of a turn.
@@ -4879,18 +5172,34 @@ mod tests {
         }
     }
 
-    /// An empty answer goes on without a check.
+    /// An answer with neither text nor a call is resumed as a cut one, without a check.
     #[tokio::test]
-    async fn an_empty_answer_goes_on_without_a_check() {
+    async fn an_empty_answer_is_resumed_as_a_cut_one() {
         let h = Harness::new(Answer::Yes);
-        let backend = fake_backend(vec![answer_step(""), answer_step("done")]).await;
+        let backend = fake_backend(vec![
+            sse(&[
+                r#"{"choices":[{"delta":{"reasoning_content":"I think."}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+            answer_step("done"),
+        ])
+        .await;
         let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
         let events = drive(&mut agent, "do it").await;
         let sent = backend.seen.lock().unwrap();
         assert_eq!(sent.len(), 2, "{events:?}");
-        assert_eq!(last_message(&sent[1])["content"], speaker::CONTINUE);
+        assert_eq!(
+            last_message(&sent[1])["content"],
+            format!("Your answer was empty. {RESUME_INSTRUCTION}")
+        );
+        let messages = sent[1]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[messages.len() - 2]["reasoning_content"],
+            "I think."
+        );
         // Only the second answer is asked about.
         assert_eq!(backend.checked.lock().unwrap().len(), 1, "{events:?}");
+        assert_eq!(resume_counts(&events), ["(1 of 3)"]);
     }
 
     /// The backends whose models end their own turns are asked nothing.
@@ -5043,9 +5352,12 @@ mod tests {
             RESTATE_CALL,
             "{events:?}"
         );
-        // The second empty answer goes on with the continuation, as any empty answer does.
+        // The second empty answer is resumed, as any empty answer is.
         assert_eq!(sent.len(), 3, "{events:?}");
-        assert_eq!(last_message(&sent[2])["content"], speaker::CONTINUE);
+        assert_eq!(
+            last_message(&sent[2])["content"],
+            format!("Your answer was empty. {RESUME_INSTRUCTION}")
+        );
     }
 
     /// Planning is long and ends in acting, so the model acting will use is asked for while the
@@ -5162,6 +5474,7 @@ mod tests {
             models: Default::default(),
             context_tokens: 8192,
             max_answer_tokens: 4096,
+            answer_by_room: false,
             protocol: Default::default(),
             grammar_enabled: false,
             effort: Default::default(),
@@ -5255,6 +5568,7 @@ mod tests {
                     models: Default::default(),
                     context_tokens: 8192,
                     max_answer_tokens: 4096,
+                    answer_by_room: false,
                     protocol: Default::default(),
                     grammar_enabled: false,
                     effort: Default::default(),
@@ -5325,6 +5639,7 @@ mod tests {
                 models: Default::default(),
                 context_tokens: 8192,
                 max_answer_tokens: 4096,
+                answer_by_room: false,
                 protocol: Default::default(),
                 grammar_enabled: false,
                 effort: Default::default(),
@@ -5496,6 +5811,7 @@ mod tests {
                 models: Default::default(),
                 context_tokens: 8192,
                 max_answer_tokens: 4096,
+                answer_by_room: false,
                 protocol: Default::default(),
                 grammar_enabled: false,
                 effort: Default::default(),
@@ -5579,6 +5895,7 @@ mod tests {
                 models: Default::default(),
                 context_tokens: 8192,
                 max_answer_tokens: 4096,
+                answer_by_room: false,
                 protocol: Default::default(),
                 grammar_enabled: false,
                 effort: Default::default(),

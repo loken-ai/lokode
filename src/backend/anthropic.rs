@@ -41,6 +41,19 @@ pub struct AnthropicProvider {
     base: String,
     /// False once the server refused `output_config.effort`.
     effort_supported: std::sync::atomic::AtomicBool,
+    /// The most tokens an answer of each model may take, as the server stated it in a refusal.
+    answer_caps: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+}
+
+/// The most tokens an answer may take, as a refusal of `max_tokens` states it.
+///
+/// The refusal reads `max_tokens: <asked> > <most>, which is the maximum allowed ...`.
+fn stated_answer_cap(refusal: &str) -> Option<u64> {
+    let (_, rest) = refusal.split_once("max_tokens: ")?;
+    let (asked, rest) = rest.split_once(" > ")?;
+    let most: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let (asked, most) = (asked.trim().parse::<u64>().ok()?, most.parse::<u64>().ok()?);
+    (most > 0 && most < asked).then_some(most)
 }
 
 impl AnthropicProvider {
@@ -66,6 +79,7 @@ impl AnthropicProvider {
                 .build()?,
             base,
             effort_supported: std::sync::atomic::AtomicBool::new(true),
+            answer_caps: Default::default(),
         })
     }
 
@@ -73,10 +87,23 @@ impl AnthropicProvider {
     ///
     /// A 4xx whose body names `effort` or `output_config` is answered by asking again without
     /// the level, and the refusal is remembered for the requests after it.
+    ///
+    /// A 4xx that states the most tokens an answer of the model may take is answered by asking
+    /// again for that many.
+    /// The figure is kept for the model's requests after it.
     async fn post(&self, req: &TurnRequest, stream: bool) -> Result<reqwest::Response> {
         use std::sync::atomic::Ordering;
         loop {
             let mut body = render(req, stream);
+            let cap = self
+                .answer_caps
+                .lock()
+                .ok()
+                .and_then(|caps| caps.get(&req.model).copied());
+            let sent_tokens = cap.map_or(u64::from(req.max_tokens), |cap| {
+                cap.min(u64::from(req.max_tokens))
+            });
+            body["max_tokens"] = sent_tokens.into();
             let supported = self.effort_supported.load(Ordering::Relaxed);
             let sent_effort = supported && body.get("output_config").is_some();
             if !supported {
@@ -101,6 +128,15 @@ impl AnthropicProvider {
                 tracing::warn!(%status, why = %text, "backend will not take effort; asking without it");
                 self.effort_supported.store(false, Ordering::Relaxed);
                 continue;
+            }
+            if status.is_client_error() {
+                if let Some(most) = stated_answer_cap(&text).filter(|&most| most < sent_tokens) {
+                    tracing::warn!(%status, most, "backend caps the answer; asking for that");
+                    if let Ok(mut caps) = self.answer_caps.lock() {
+                        caps.insert(req.model.clone(), most);
+                        continue;
+                    }
+                }
             }
             return Err(anyhow!("anthropic {status}: {text}"));
         }
@@ -626,6 +662,24 @@ mod tests {
         }]);
         let body = render(&req(vec![m]), true);
         assert!(body["messages"][0]["content"][0]["input"].is_object());
+    }
+
+    /// A refusal that states the most tokens an answer may take is read for that figure.
+    #[test]
+    fn a_refusal_states_the_most_an_answer_may_take() {
+        let refusal = r#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 120000 > 64000, which is the maximum allowed number of output tokens for claude-x"}}"#;
+        assert_eq!(stated_answer_cap(refusal), Some(64_000));
+        assert_eq!(stated_answer_cap("max_tokens: field required"), None);
+        assert_eq!(stated_answer_cap("max_tokens: 100 > 200"), None);
+    }
+
+    /// The reasoning sent back with a turn is not part of what this API reads.
+    #[test]
+    fn the_reasoning_of_a_turn_is_not_sent() {
+        let m = Message::assistant("partial").with_reasoning("thinking");
+        let body = render(&req(vec![Message::user("hi"), m]), true);
+        assert_eq!(body["messages"][1]["content"][0]["text"], "partial");
+        assert!(!body.to_string().contains("thinking"), "{body}");
     }
 
     #[test]

@@ -294,6 +294,7 @@ impl Session {
             .iter()
             .map(|m| {
                 let mut total = m.content.len() + m.role.len();
+                total += m.reasoning_content.as_ref().map_or(0, String::len);
                 if let Some(calls) = &m.tool_calls {
                     for call in calls {
                         total += call.function.arguments.len();
@@ -302,6 +303,20 @@ impl Session {
                 total
             })
             .sum()
+    }
+
+    /// The tokens `window` leaves for the answer after the prompt.
+    ///
+    /// The prompt is the history and `extra_chars` sent beside it, at the measured ratio.
+    /// The estimate is raised by the safety margin the history budget keeps.
+    ///
+    /// The room is at least `reserve`, within what the unraised estimate leaves.
+    /// It is at least one token.
+    pub fn answer_room(&self, window: usize, extra_chars: usize, reserve: usize) -> usize {
+        let tokens = (self.size_chars() + extra_chars) as f64 / self.chars_per_token;
+        let room = window.saturating_sub((tokens / SAFETY).ceil() as usize);
+        let floor = reserve.min(window.saturating_sub(tokens.ceil() as usize));
+        room.max(floor).max(1)
     }
 
     /// Characters the history may currently occupy.
@@ -337,6 +352,7 @@ impl Session {
                 _ => 3,
             };
             parts[at].1 += m.content.len() + m.role.len();
+            parts[at].1 += m.reasoning_content.as_ref().map_or(0, String::len);
         }
         Occupancy {
             percent: self.fullness_percent(),
@@ -680,6 +696,28 @@ mod tests {
         assert!(tool_output_chars(4096, answer_reserve(4096, 4096)) > 0);
         // A window that can afford what was asked keeps it.
         assert_eq!(answer_reserve(32_768, 4096), 4096);
+    }
+
+    /// The answer has the room the prompt leaves in the window, never less than the reserve
+    /// the history budget keeps free.
+    #[test]
+    fn the_answer_has_the_room_the_prompt_leaves() {
+        let mut s = Session::new("x".repeat(4000), 32_768, 4096);
+        // 4006 characters at 4 a token, raised by the safety margin.
+        let room = s.answer_room(32_768, 0, 4096);
+        assert_eq!(room, 32_768 - (1001.5_f64 / SAFETY).ceil() as usize);
+        // What is sent beside the history counts as prompt.
+        assert_eq!(
+            s.answer_room(32_768, 4000, 4096),
+            32_768 - (2001.5_f64 / SAFETY).ceil() as usize
+        );
+        // The reasoning sent back with an answer is part of the prompt.
+        s.push(Message::assistant("").with_reasoning(&"y".repeat(4000)));
+        assert!(s.answer_room(32_768, 0, 4096) < room - 1000);
+        // A prompt near the window still leaves the reserve, within the window.
+        let full = Session::new("x".repeat(120_000), 32_768, 4096);
+        assert_eq!(full.answer_room(32_768, 0, 4096), 2766);
+        assert_eq!(full.answer_room(29_000, 0, 4096), 1);
     }
 
     use super::*;
