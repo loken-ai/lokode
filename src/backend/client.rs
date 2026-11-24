@@ -67,6 +67,9 @@ pub struct BackendClient {
     /// Whether the server takes `reasoning_effort`.
     /// Learned the way `usage_supported` is.
     effort_supported: AtomicBool,
+    /// Whether the server takes `thinking_token_budget`.
+    /// Learned the way `effort_supported` is, apart from it.
+    budget_supported: AtomicBool,
     /// The widest window the server takes for the model last asked about.
     /// Set from the model list of the server once learned.
     served_window: std::sync::Mutex<Option<(String, usize)>>,
@@ -112,6 +115,7 @@ impl BackendClient {
             base: base_url.into(),
             usage_supported: AtomicBool::new(true),
             effort_supported: AtomicBool::new(true),
+            budget_supported: AtomicBool::new(true),
             served_window: std::sync::Mutex::new(None),
         }
     }
@@ -170,7 +174,11 @@ impl BackendClient {
             if !self.effort_supported.load(Ordering::Relaxed) {
                 req.reasoning_effort = None;
             }
+            if !self.budget_supported.load(Ordering::Relaxed) {
+                req.thinking_token_budget = None;
+            }
             let asked_for_effort = req.reasoning_effort.is_some();
+            let asked_for_budget = req.thinking_token_budget.is_some();
             let attempt = self
                 .with_retries(|| {
                     let req = req.clone();
@@ -199,6 +207,10 @@ impl BackendClient {
                 Err(e) if asked_for_effort && mentions(&e, &["reasoning_effort"]) => {
                     tracing::warn!(why = %e, "backend will not take reasoning_effort; asking without it");
                     self.effort_supported.store(false, Ordering::Relaxed);
+                }
+                Err(e) if asked_for_budget && mentions(&e, &["thinking_token_budget"]) => {
+                    tracing::warn!(why = %e, "backend will not take thinking_token_budget; asking without it");
+                    self.budget_supported.store(false, Ordering::Relaxed);
                 }
                 Err(e) => return Err(e),
             }
@@ -239,6 +251,10 @@ impl BackendClient {
                         include_usage: true,
                     });
             let asked_for_usage = req.stream_options.is_some();
+            if !self.budget_supported.load(Ordering::Relaxed) {
+                req.thinking_token_budget = None;
+            }
+            let asked_for_budget = req.thinking_token_budget.is_some();
 
             let attempt = self
                 .with_retries(|| {
@@ -272,6 +288,12 @@ impl BackendClient {
                         "backend will not take stream_options; giving up token counts for this session"
                     );
                     self.usage_supported.store(false, Ordering::Relaxed);
+                    continue;
+                }
+                // Ask again without the reasoning bound.
+                Err(e) if asked_for_budget && mentions(&e, &["thinking_token_budget"]) => {
+                    tracing::warn!(why = %e, "backend will not take thinking_token_budget; asking without it");
+                    self.budget_supported.store(false, Ordering::Relaxed);
                     continue;
                 }
                 // It is not worked around here.
@@ -758,6 +780,7 @@ impl BackendClient {
     fn render(&self, req: crate::backend::provider::TurnRequest) -> ChatCompletionRequest {
         let native = req.tools.is_some();
         let effort = self.effort_of(&req);
+        let budget = self.budget_of(&req);
         ChatCompletionRequest {
             model: req.model,
             messages: req.messages,
@@ -772,7 +795,20 @@ impl BackendClient {
             tools: req.tools,
             tool_choice: native.then(|| "auto".to_string()),
             reasoning_effort: effort,
+            thinking_token_budget: budget,
         }
+    }
+
+    /// The `thinking_token_budget` of a request.
+    ///
+    /// A request that reasons at a level with a bound sends it.
+    /// A request that does not reason, or a level without a bound, sends nothing.
+    /// Nothing is sent to a server that refused the field.
+    fn budget_of(&self, req: &crate::backend::provider::TurnRequest) -> Option<u32> {
+        if !self.budget_supported.load(Ordering::Relaxed) || !req.reason {
+            return None;
+        }
+        req.effort.and_then(|effort| effort.thinking_budget())
     }
 
     /// The `reasoning_effort` word of a request.
@@ -877,6 +913,202 @@ mod tests {
             c.render(req(true, Some(Effort::High))).reasoning_effort,
             None
         );
+    }
+
+    /// Each level sends its bound in `thinking_token_budget`, and `high` sends none.
+    /// A request that does not reason sends none.
+    #[test]
+    fn every_level_sends_its_thinking_budget() {
+        use crate::config::Effort;
+        let c = BackendClient::new("http://127.0.0.1:1");
+        let req = |reason, effort| crate::backend::provider::TurnRequest {
+            model: "m".into(),
+            messages: Vec::new(),
+            tools: None,
+            grammar: None,
+            max_tokens: 8,
+            temperature: None,
+            user: None,
+            reason,
+            effort,
+            purpose: crate::backend::meter::Purpose::Step,
+        };
+        for (level, budget) in [
+            (Effort::Low, Some(4096)),
+            (Effort::Medium, Some(16384)),
+            (Effort::High, None),
+        ] {
+            assert_eq!(
+                c.render(req(true, Some(level))).thinking_token_budget,
+                budget
+            );
+        }
+        assert_eq!(
+            c.render(req(false, Some(Effort::Low)))
+                .thinking_token_budget,
+            None
+        );
+        assert_eq!(c.render(req(false, None)).thinking_token_budget, None);
+    }
+
+    /// A server that refuses `thinking_token_budget` is asked again without it, once.
+    /// Later requests omit it, and `reasoning_effort` stays.
+    #[tokio::test]
+    async fn a_refused_budget_is_dropped_and_remembered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, bool)>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(at) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len: usize = text
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if n >= at + 4 + len {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let budget = text.contains("thinking_token_budget");
+                let effort = text.contains("reasoning_effort");
+                log.lock().unwrap().push((budget, effort));
+                let (status, body) = match budget {
+                    true => (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"unknown field thinking_token_budget"}}"#,
+                    ),
+                    false => ("200 OK", r#"{"choices":[{"message":{"content":"ok"}}]}"#),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let c = BackendClient::new(base);
+        let asking = || {
+            c.render(crate::backend::provider::TurnRequest {
+                model: "m".into(),
+                messages: vec![crate::backend::wire::Message::user("hi")],
+                tools: None,
+                grammar: None,
+                max_tokens: 8,
+                temperature: None,
+                user: None,
+                reason: true,
+                effort: Some(crate::config::Effort::Low),
+                purpose: crate::backend::meter::Purpose::Step,
+            })
+        };
+        let purpose = crate::backend::meter::Purpose::Step;
+        assert_eq!(c.complete_request(asking(), purpose).await.unwrap(), "ok");
+        assert_eq!(c.complete_request(asking(), purpose).await.unwrap(), "ok");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(true, true), (false, true), (false, true)]
+        );
+        assert!(c.effort_supported.load(Ordering::Relaxed));
+    }
+
+    /// The same refusal through the stream: the retry and the later requests omit the bound.
+    #[tokio::test]
+    async fn a_refused_budget_is_dropped_and_remembered_when_streaming() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, bool)>::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    n += sock.read(&mut buf[n..]).await.unwrap();
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let Some(at) = text.find("\r\n\r\n") else {
+                        continue;
+                    };
+                    let len: usize = text
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if n >= at + 4 + len {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let budget = text.contains("thinking_token_budget");
+                let effort = text.contains("reasoning_effort");
+                // The model list the client reads on the side is not a chat request.
+                if text.starts_with("POST") {
+                    log.lock().unwrap().push((budget, effort));
+                }
+                let (status, kind, body) = match budget {
+                    true => (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":{"message":"unknown field thinking_token_budget"}}"#,
+                    ),
+                    false => (
+                        "200 OK",
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ),
+                };
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let c = BackendClient::new(base);
+        let asking = || {
+            c.render(crate::backend::provider::TurnRequest {
+                model: "m".into(),
+                messages: vec![crate::backend::wire::Message::user("hi")],
+                tools: None,
+                grammar: None,
+                max_tokens: 8,
+                temperature: None,
+                user: None,
+                reason: true,
+                effort: Some(crate::config::Effort::Low),
+                purpose: crate::backend::meter::Purpose::Step,
+            })
+        };
+        let purpose = crate::backend::meter::Purpose::Step;
+        for _ in 0..2 {
+            let stream = c.stream_request(asking(), purpose).await.unwrap();
+            let events: Vec<_> = stream.collect().await;
+            assert!(events.iter().all(|e| e.is_ok()), "{events:?}");
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(true, true), (false, true), (false, true)]
+        );
+        assert!(c.effort_supported.load(Ordering::Relaxed));
     }
 
     /// A question beside the turn asks the server for as little reasoning as it allows.

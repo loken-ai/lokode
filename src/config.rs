@@ -548,6 +548,16 @@ impl Effort {
         }
     }
 
+    /// The most tokens a model reasons for at this level, or none for no bound.
+    /// The bound caps the reasoning tokens before the server closes the reasoning.
+    pub fn thinking_budget(self) -> Option<u32> {
+        match self {
+            Effort::Low => Some(4096),
+            Effort::Medium => Some(16384),
+            Effort::High => None,
+        }
+    }
+
     /// The level a configuration file's word names, or the words that are accepted.
     pub fn named(name: &str) -> Result<Self, String> {
         match name {

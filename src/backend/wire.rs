@@ -238,6 +238,10 @@ pub struct ChatCompletionRequest {
     /// Dropped for the session by a server that rejects the field.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// The most tokens the server lets the reasoning spend before it closes it.
+    /// Dropped for the session by a server that rejects the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -502,6 +506,7 @@ mod tests {
             tools: None,
             tool_choice: None,
             reasoning_effort: None,
+            thinking_token_budget: None,
         };
 
         let value = serde_json::to_value(&request).unwrap();
