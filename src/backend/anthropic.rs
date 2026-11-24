@@ -381,6 +381,8 @@ impl Provider for AnthropicProvider {
             // Reporting false keeps the agent on native tool calling here.
             grammar: false,
             usage_in_stream: true,
+            // The models of this API end their own turns.
+            asks_next_speaker: false,
         }
     }
 

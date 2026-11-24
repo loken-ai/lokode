@@ -69,6 +69,11 @@ pub struct Capabilities {
     /// Without it the chars-per-token estimate is never corrected.
     /// The context budget then stays an estimate.
     pub usage_in_stream: bool,
+    /// Whether an answer without a tool call is followed by asking the model who speaks next.
+    ///
+    /// True where a model can end its answer on an action it announces and does not call.
+    /// False where the models end their own turns and their own agent asks nothing.
+    pub asks_next_speaker: bool,
 }
 
 #[async_trait]

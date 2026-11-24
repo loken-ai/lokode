@@ -650,6 +650,7 @@ impl crate::backend::provider::Provider for BackendClient {
             // The client stops asking for usage once a server has rejected the field.
             // This reports what is actually happening.
             usage_in_stream: self.usage_supported.load(Ordering::Relaxed),
+            asks_next_speaker: true,
         }
     }
 
@@ -800,11 +801,15 @@ impl BackendClient {
     /// The `thinking_token_budget` of a request.
     ///
     /// A request that reasons at a level with a bound sends it.
-    /// A request that does not reason, or a level without a bound, sends nothing.
+    /// A level without a bound sends nothing.
+    /// A request that does not reason sends 0, which closes the reasoning at once.
     /// Nothing is sent to a server that refused the field.
     fn budget_of(&self, req: &crate::backend::provider::TurnRequest) -> Option<u32> {
-        if !self.budget_supported.load(Ordering::Relaxed) || !req.reason {
+        if !self.budget_supported.load(Ordering::Relaxed) {
             return None;
+        }
+        if !req.reason {
+            return Some(0);
         }
         req.effort.and_then(|effort| effort.thinking_budget())
     }
@@ -914,7 +919,7 @@ mod tests {
     }
 
     /// Each level sends its bound in `thinking_token_budget`, and `high` sends none.
-    /// A request that does not reason sends none.
+    /// A request that does not reason sends 0.
     #[test]
     fn every_level_sends_its_thinking_budget() {
         use crate::config::Effort;
@@ -944,9 +949,9 @@ mod tests {
         assert_eq!(
             c.render(req(false, Some(Effort::Low)))
                 .thinking_token_budget,
-            None
+            Some(0)
         );
-        assert_eq!(c.render(req(false, None)).thinking_token_budget, None);
+        assert_eq!(c.render(req(false, None)).thinking_token_budget, Some(0));
     }
 
     /// A server that refuses `thinking_token_budget` is asked again without it, once.

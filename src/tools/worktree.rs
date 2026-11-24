@@ -1176,6 +1176,7 @@ mod tests {
                     native_tools: false,
                     grammar: false,
                     usage_in_stream: false,
+                    asks_next_speaker: false,
                 }
             }
             async fn stream(

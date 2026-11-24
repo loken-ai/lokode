@@ -29,16 +29,19 @@ pub enum Purpose {
     Probe,
     /// A question a tool server asked the model.
     Sampling,
+    /// Who speaks after an answer that called no tool.
+    Check,
 }
 
 impl Purpose {
-    const ALL: [Purpose; 6] = [
+    const ALL: [Purpose; 7] = [
         Purpose::Step,
         Purpose::Guess,
         Purpose::Review,
         Purpose::Repair,
         Purpose::Probe,
         Purpose::Sampling,
+        Purpose::Check,
     ];
 
     fn at(self) -> usize {
@@ -54,6 +57,7 @@ impl Purpose {
             Purpose::Repair => "repairs",
             Purpose::Probe => "startup probe",
             Purpose::Sampling => "tool servers",
+            Purpose::Check => "turn-end checks",
         }
     }
 }

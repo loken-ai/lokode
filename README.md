@@ -28,6 +28,8 @@ Without `--max-steps`, a turn goes on while it changes files or makes calls it h
 It stops after as many steps without either as its first change took, or when its own steps no longer fit the window.  
 `--max-steps` stops each turn at that many steps.
 
+An answer that calls no tool ends the turn, unless the model, when asked, says it has more to do.
+
 Each row opens its guide at <https://loken-ai.github.io/lokode/>.
 Rows marked local rely on the model running on your machine.
 

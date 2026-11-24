@@ -12,6 +12,7 @@ use crate::agent::protocol::{
     TurnEnvelope,
 };
 use crate::agent::session::Session;
+use crate::agent::speaker;
 use crate::backend::client::{ChunkStream, StreamEvent, UNSUPPORTED_NATIVE_TOOLS};
 use crate::backend::provider::{Provider, TurnRequest};
 use crate::backend::repair::{self, MAX_REPAIR_ATTEMPTS};
@@ -765,6 +766,9 @@ pub struct TurnTally {
     pub cut_resumed: bool,
     /// How many times the model was asked again for a tool call it wrote as text.
     pub unread_calls: usize,
+    /// How many times in a row the turn went on because the model said it speaks next.
+    /// Back to 0 after a step that calls a tool.
+    pub continued: usize,
     /// How many steps the turn took to its first change, once it has made one.
     pub first_change: Option<usize>,
     /// The step of the turn's last change, counted from one.
@@ -2399,6 +2403,12 @@ impl Agent {
                     self.close_step(record);
                     continue;
                 }
+                // An answer that announces work it does not call goes on.
+                if self.speaks_next(&asked, &turn.text, &cancel, &events).await {
+                    self.session.push(Message::user(speaker::CONTINUE));
+                    self.close_step(record);
+                    continue;
+                }
                 // A turn-end hook that blocks hands its reason back, and the turn goes on.
                 if let Some(reason) = self.held_by_turn_end(&turn.text).await {
                     let _ = events
@@ -2418,6 +2428,7 @@ impl Agent {
                 return Ok(());
             }
             record.after.tools = turn.calls.iter().map(|c| c.name.clone()).collect();
+            self.this_turn.continued = 0;
 
             // Whether this step got anywhere.
             // A call that failed learned nothing, and a call already answered this turn learned
@@ -3129,6 +3140,77 @@ impl Agent {
         // when a formatter or a test suite is worth running.
         let outcome = (why != "interrupted").then_some(crate::sound::Outcome::Error);
         self.end_turn(events, outcome).await;
+    }
+
+    /// Whether the model speaks after `answer`, its answer to `asked` that called no tool.
+    ///
+    /// An empty answer goes on without asking.
+    /// Any other answer is asked about with [`speaker::request`].
+    /// The turn goes on at most [`speaker::CONTINUED_AT_MOST`] times in a row.
+    /// A backend that declares no such check, a backend failure, an interruption and a check
+    /// that fails all end the turn.
+    /// A continuation, a failed check and the limit once reached are each said in a notice.
+    async fn speaks_next(
+        &mut self,
+        asked: &str,
+        answer: &str,
+        cancel: &CancellationToken,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> bool {
+        let caps = self.backend.capabilities();
+        if !caps.asks_next_speaker || is_backend_failure(answer) || cancel.is_cancelled() {
+            return false;
+        }
+        if self.this_turn.continued >= speaker::CONTINUED_AT_MOST {
+            let _ = events
+                .send(AgentEvent::Notice(format!(
+                    "the model said {} times in a row that it has more to do without calling \
+                     a tool; the turn ends",
+                    speaker::CONTINUED_AT_MOST
+                )))
+                .await;
+            return false;
+        }
+        let said = if answer.trim().is_empty() {
+            "the answer was empty".to_string()
+        } else {
+            let req = speaker::request(
+                self.cfg.model.clone(),
+                asked,
+                answer,
+                self.cfg.grammar_enabled && caps.grammar,
+                &self.session.id,
+            );
+            let _ = events.send(AgentEvent::Phase(Phase::Waiting)).await;
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return false,
+                r = self.backend.complete(req) => r,
+            };
+            match reply.and_then(|r| speaker::read(&r)) {
+                Ok(speaker::Speaker::Model) => "the answer says the model has more to do".into(),
+                Ok(speaker::Speaker::User) => return false,
+                Err(e) => {
+                    tracing::warn!(why = %format!("{e:#}"), "the next speaker check failed");
+                    let _ = events
+                        .send(AgentEvent::Notice(format!(
+                            "could not tell whether the model has more to do ({e:#}); the \
+                             turn ends"
+                        )))
+                        .await;
+                    return false;
+                }
+            }
+        };
+        self.this_turn.continued += 1;
+        let _ = events
+            .send(AgentEvent::Notice(format!(
+                "{said}; asking it to continue ({} of {})",
+                self.this_turn.continued,
+                speaker::CONTINUED_AT_MOST
+            )))
+            .await;
+        true
     }
 
     /// How many times turn-end hooks may keep one turn going.
@@ -3893,7 +3975,15 @@ mod tests {
     struct FakeBackend {
         url: String,
         seen: StdArc<Mutex<Vec<serde_json::Value>>>,
+        /// The requests that asked who speaks next, kept apart from the steps.
+        checked: StdArc<Mutex<Vec<serde_json::Value>>>,
     }
+
+    /// The reply of a check that gives the turn back to the person.
+    const USER_SPEAKS: &str = r#"{"reasoning": "rule 3", "next_speaker": "user"}"#;
+
+    /// The reply of a check that says the model goes on.
+    const MODEL_SPEAKS: &str = r#"{"reasoning": "rule 1", "next_speaker": "model"}"#;
 
     async fn fake_backend(responses: Vec<String>) -> FakeBackend {
         fake_backend_serving(responses, None).await
@@ -3903,18 +3993,36 @@ mod tests {
     /// been answered, and an empty list before.
     /// `None` lists nothing, ever.
     async fn fake_backend_serving(responses: Vec<String>, window: Option<usize>) -> FakeBackend {
+        fake_backend_with(responses, Vec::new(), window).await
+    }
+
+    /// The same, answering the checks of who speaks next from `checks`.
+    /// A check past the end of `checks` is answered [`USER_SPEAKS`].
+    async fn fake_backend_checking(responses: Vec<String>, checks: Vec<String>) -> FakeBackend {
+        fake_backend_with(responses, checks, None).await
+    }
+
+    async fn fake_backend_with(
+        responses: Vec<String>,
+        checks: Vec<String>,
+        window: Option<usize>,
+    ) -> FakeBackend {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen: StdArc<Mutex<Vec<serde_json::Value>>> = StdArc::new(Mutex::new(Vec::new()));
+        let checked: StdArc<Mutex<Vec<serde_json::Value>>> = Default::default();
         let recorder = seen.clone();
+        let check_recorder = checked.clone();
 
         tokio::spawn(async move {
             let mut queue = responses.into_iter();
+            let mut checks = checks.into_iter();
             while let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
+                let mut body: Option<serde_json::Value> = None;
                 // Read until the body has arrived.
                 // The request declares its length.
                 while let Ok(n) = sock.read(&mut chunk).await {
@@ -3935,11 +4043,18 @@ mod tests {
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or(0);
                     if buf.len() >= head_end + 4 + len {
-                        if let Ok(v) = serde_json::from_str(&text[head_end + 4..]) {
-                            recorder.lock().unwrap().push(v);
-                        }
+                        body = serde_json::from_str(&text[head_end + 4..]).ok();
                         break;
                     }
+                }
+                let is_check = body
+                    .as_ref()
+                    .and_then(|v| v["messages"].as_array()?.last().cloned())
+                    .is_some_and(|m| m["content"] == speaker::QUESTION);
+                match body {
+                    Some(v) if is_check => check_recorder.lock().unwrap().push(v),
+                    Some(v) => recorder.lock().unwrap().push(v),
+                    None => {}
                 }
                 // The model list is asked once per model and is not part of a script: it states no
                 // window, and the queue is kept for the turns.
@@ -3961,6 +4076,8 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                         body.len()
                     )
+                } else if is_check {
+                    checks.next().unwrap_or_else(|| json_reply(USER_SPEAKS))
                 } else {
                     queue.next().unwrap_or_else(|| {
                         "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".into()
@@ -3975,6 +4092,7 @@ mod tests {
         FakeBackend {
             url: format!("http://127.0.0.1:{port}"),
             seen,
+            checked,
         }
     }
 
@@ -4568,6 +4686,7 @@ mod tests {
         let backend = FakeBackend {
             url: format!("http://127.0.0.1:{port}"),
             seen: Default::default(),
+            checked: Default::default(),
         };
         let h = Harness::new(Answer::Yes);
         let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
@@ -4617,6 +4736,172 @@ mod tests {
             why.starts_with("stopped after 2 steps: the answer was cut"),
             "{why}"
         );
+    }
+
+    /// The notices of a turn.
+    fn notices(events: &[AgentEvent]) -> Vec<&String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Notice(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last message of a request the fake backend was sent.
+    fn last_message(req: &Value) -> Value {
+        req["messages"].as_array().unwrap().last().unwrap().clone()
+    }
+
+    /// An answer that calls no tool is followed by a small request asking who speaks next.
+    #[tokio::test]
+    async fn an_answer_without_a_call_is_asked_who_speaks_next() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend(vec![answer_step("It is a command line tool.")]).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "what is this").await;
+        assert_eq!(backend.seen.lock().unwrap().len(), 1, "{events:?}");
+        let checked = backend.checked.lock().unwrap();
+        assert_eq!(checked.len(), 1, "{events:?}");
+        let req = &checked[0];
+        assert_eq!(req["model"], "test");
+        assert_eq!(req["stream"], false);
+        assert!(req.get("tools").is_none(), "{req}");
+        assert_eq!(req["reasoning_effort"], "minimal");
+        assert_eq!(req["thinking_token_budget"], 0);
+        assert_eq!(req["max_tokens"], speaker::answer_tokens());
+        assert_eq!(
+            req["response_format"]["json_schema"]["schema"],
+            speaker::schema()
+        );
+        assert_eq!(req["user"], format!("{}-check", agent.session.id));
+        let said: Vec<(&str, &str)> = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("user", "what is this"),
+                ("assistant", "It is a command line tool."),
+                ("user", speaker::QUESTION),
+            ]
+        );
+        assert!(notices(&events).is_empty(), "{events:?}");
+    }
+
+    /// An answer the model says it continues goes on, and the turn ends at the next answer the
+    /// model says is complete.
+    #[tokio::test]
+    async fn an_answer_the_model_says_it_continues_goes_on() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend_checking(
+            vec![
+                answer_step("Let me verify the build:"),
+                answer_step("The build passes."),
+            ],
+            vec![json_reply(MODEL_SPEAKS), json_reply(USER_SPEAKS)],
+        )
+        .await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "check the build").await;
+        assert_eq!(stopped(&events), None, "{events:?}");
+        let sent = backend.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{events:?}");
+        assert_eq!(last_message(&sent[1])["content"], speaker::CONTINUE);
+        assert_eq!(backend.checked.lock().unwrap().len(), 2);
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n.ends_with("asking it to continue (1 of 3)")),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    /// The turn goes on at most 3 times in a row.
+    /// The count starts again after a step that calls a tool.
+    #[tokio::test]
+    async fn the_continuations_in_a_row_are_bounded_and_counted_from_the_last_call() {
+        let h = Harness::new(Answer::Yes);
+        let mut script = vec![
+            answer_step("Let me look:"),
+            tool_step("l", "list_dir", serde_json::json!({"path": "."})),
+        ];
+        script.extend((0..4).map(|i| answer_step(&format!("Next, step {i}:"))));
+        let backend = fake_backend_checking(script, vec![json_reply(MODEL_SPEAKS); 8]).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        agent.cfg.max_steps = 16;
+        let events = drive(&mut agent, "look around").await;
+        assert_eq!(stopped(&events), None, "{events:?}");
+        // One continuation before the call, 3 after it, and no check once the limit is reached.
+        assert_eq!(backend.seen.lock().unwrap().len(), 6, "{events:?}");
+        assert_eq!(backend.checked.lock().unwrap().len(), 4, "{events:?}");
+        let said = notices(&events);
+        let counts: Vec<&str> = said
+            .iter()
+            .filter_map(|n| n.split("asking it to continue ").nth(1))
+            .collect();
+        assert_eq!(counts, ["(1 of 3)", "(1 of 3)", "(2 of 3)", "(3 of 3)"]);
+        assert!(
+            said.last().unwrap().contains("3 times in a row"),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    /// A check that cannot be read, and a check the backend refuses, end the turn as it ended
+    /// before, with a notice.
+    #[tokio::test]
+    async fn a_failed_check_ends_the_turn() {
+        let refused =
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+                .to_string();
+        for reply in [json_reply("the model should go on"), refused] {
+            let h = Harness::new(Answer::Yes);
+            let backend =
+                fake_backend_checking(vec![answer_step("Let me verify:")], vec![reply]).await;
+            let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+            let events = drive(&mut agent, "verify it").await;
+            assert_eq!(backend.seen.lock().unwrap().len(), 1, "{events:?}");
+            assert_eq!(backend.checked.lock().unwrap().len(), 1, "{events:?}");
+            assert!(
+                notices(&events)
+                    .iter()
+                    .any(|n| n.starts_with("could not tell whether the model has more to do")),
+                "{events:?}"
+            );
+            assert_eq!(stopped(&events), None, "{events:?}");
+            assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+        }
+    }
+
+    /// An empty answer goes on without a check.
+    #[tokio::test]
+    async fn an_empty_answer_goes_on_without_a_check() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend(vec![answer_step(""), answer_step("done")]).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "do it").await;
+        let sent = backend.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{events:?}");
+        assert_eq!(last_message(&sent[1])["content"], speaker::CONTINUE);
+        // Only the second answer is asked about.
+        assert_eq!(backend.checked.lock().unwrap().len(), 1, "{events:?}");
+    }
+
+    /// The backends whose models end their own turns are asked nothing.
+    #[test]
+    fn only_the_openai_compatible_backend_asks_who_speaks_next() {
+        let openai = crate::backend::client::BackendClient::new("http://127.0.0.1:1");
+        assert!(openai.capabilities().asks_next_speaker);
+        let anthropic =
+            crate::backend::anthropic::AnthropicProvider::new("http://127.0.0.1:1".into(), "k")
+                .unwrap();
+        assert!(!anthropic.capabilities().asks_next_speaker);
     }
 
     /// After a cut answer, an existing file is not written whole again: the call is refused.
@@ -4749,13 +5034,18 @@ mod tests {
             r#"{"choices":[{"delta":{"reasoning_content":"<tool_call>\n<function=list_files>\n</function>\n</tool_call>"}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
         ]);
-        let backend = fake_backend(vec![stranded.clone(), stranded]).await;
+        let backend = fake_backend(vec![stranded.clone(), stranded, answer_step("listed")]).await;
         let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
         let events = drive(&mut agent, "list the files").await;
         let sent = backend.seen.lock().unwrap();
-        assert_eq!(sent.len(), 2, "asked again not once: {events:?}");
-        let last = sent[1]["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["content"], RESTATE_CALL);
+        assert_eq!(
+            last_message(&sent[1])["content"],
+            RESTATE_CALL,
+            "{events:?}"
+        );
+        // The second empty answer goes on with the continuation, as any empty answer does.
+        assert_eq!(sent.len(), 3, "{events:?}");
+        assert_eq!(last_message(&sent[2])["content"], speaker::CONTINUE);
     }
 
     /// Planning is long and ends in acting, so the model acting will use is asked for while the

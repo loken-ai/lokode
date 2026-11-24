@@ -12,5 +12,6 @@ pub mod repairs;
 pub mod retrieve;
 pub mod roles;
 pub mod session;
+pub mod speaker;
 pub mod steps;
 pub mod transcript;
