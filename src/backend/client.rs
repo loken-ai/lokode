@@ -756,10 +756,10 @@ fn model_ids(body: &serde_json::Value) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// The server root for the /api/show endpoint.
+/// The server root for the `/api` endpoints.
 ///
 /// Strips trailing `/` from base, then removes a trailing `/v1` if present.
-fn server_root(base: &str) -> String {
+pub(crate) fn server_root(base: &str) -> String {
     let root = base.trim_end_matches('/');
     root.strip_suffix("/v1").unwrap_or(root).to_string()
 }

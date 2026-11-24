@@ -28,6 +28,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 
 - Context: learn the model's window once the server has loaded it.
 - Backend: ask the server's model list once per model, even when it gives no window.
+- Context: read the model's window from a server named by its /v1 address.
 - Web fetch: read a page whose text holds a character the tag check used to cut.
 - Hooks: show both outputs of a blocking hook and keep the end of a long one.
 - Tools: let write_file create again a file deleted since it was read.

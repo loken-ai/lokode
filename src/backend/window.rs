@@ -12,9 +12,8 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The window `model` is loaded with, when the backend says.
 pub async fn of(http: &reqwest::Client, base: &str, model: &str) -> Option<usize> {
-    let url = format!("{}/api/models/loaded", base.trim_end_matches('/'));
     let body = http
-        .get(&url)
+        .get(loaded_url(base))
         .timeout(TIMEOUT)
         .send()
         .await
@@ -23,6 +22,15 @@ pub async fn of(http: &reqwest::Client, base: &str, model: &str) -> Option<usize
         .await
         .ok()?;
     from_listing(&body, model)
+}
+
+/// The loaded-models listing of the server at `base`.
+/// The listing sits at the server's root, beside the OpenAI routes a base ending in `/v1` names.
+fn loaded_url(base: &str) -> String {
+    format!(
+        "{}/api/models/loaded",
+        crate::backend::client::server_root(base)
+    )
 }
 
 /// The context length for `model` in a loaded-models listing.
@@ -41,6 +49,15 @@ fn from_listing(body: &serde_json::Value, model: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The listing is asked of the server's root, whether the base names its OpenAI routes or not.
+    #[test]
+    fn the_listing_is_asked_at_the_servers_root() {
+        let want = "http://host:11434/api/models/loaded";
+        assert_eq!(loaded_url("http://host:11434/v1"), want);
+        assert_eq!(loaded_url("http://host:11434/v1/"), want);
+        assert_eq!(loaded_url("http://host:11434"), want);
+    }
 
     #[test]
     fn the_window_is_read_for_the_model_that_is_asked_about() {
