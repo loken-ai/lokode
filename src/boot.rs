@@ -495,8 +495,6 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
         learn_window: find_window,
         learned_window: None,
         window_asked_for: None,
-        barren: Default::default(),
-        failures: Default::default(),
         from_guess: Default::default(),
         repeats: Default::default(),
         before_plan: None,

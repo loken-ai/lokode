@@ -389,12 +389,14 @@ fn fails_the_run(notice: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Every stop of a turn fails the run, a turn that got nowhere as much as a step limit.
+    /// Every stop of a turn fails the run, a detected loop as much as a step limit.
     #[test]
     fn a_stopped_turn_fails_the_run() {
         assert!(fails_the_run(
-            "stopped: 3 steps in a row that got nowhere (last: read_file). Say what to do \
-             differently."
+            "stopped: read_file was called 5 times in a row with the same arguments."
+        ));
+        assert!(fails_the_run(
+            "stopped: the answer kept repeating the same text."
         ));
         assert!(fails_the_run("stopped after 4 steps (max_steps)"));
         assert!(fails_the_run("backend error: connection refused"));

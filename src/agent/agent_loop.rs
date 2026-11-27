@@ -349,12 +349,6 @@ fn last_is_parallel(registry: &Registry, run: &[ResolvedCall]) -> bool {
         .unwrap_or(false)
 }
 
-/// How many steps may fail outright, one after another, before the turn is given back.
-///
-/// 3 is enough for a search that guesses wrong twice and then reads the tree, and short enough that
-/// a model repeating a broken idea costs 3 context reads and not 16.
-const BARREN_STEPS: u32 = 3;
-
 /// A guess in flight: the work, and the token that abandons it.
 type Guessing = (
     tokio::task::JoinHandle<Option<(String, ToolOutput)>>,
@@ -472,13 +466,6 @@ const REVIEW_ARG_CHARS: usize = 4000;
 /// A reviewer that writes a paragraph is discussing the change rather than objecting to it, and a
 /// paragraph in front of the model is a paragraph it will argue with.
 const REVIEW_SAID_CHARS: usize = 400;
-
-/// How many calls may fail in a turn that has changed nothing before it is given back.
-///
-/// Counted across the turn rather than in a row, because a model that gets its own arguments wrong
-/// alternates between calls that work and calls that cannot, and never fails often enough in a row
-/// to be stopped by the other rule.
-const FAILED_CALLS: u32 = 6;
 
 /// Whether the question is one the project itself answers.
 ///
@@ -604,6 +591,12 @@ fn said_before(known: &ToolOutput) -> ToolOutput {
         images: Vec::new(),
     }
 }
+
+/// The notice of a turn stopped because the answer streamed the same text again and again.
+const LOOP_IN_TEXT: &str = "stopped: the answer kept repeating the same text.";
+
+/// The result of each call of a step stopped because a call repeated itself.
+const LOOP_CALL_NOT_RUN: &str = "[error] not run: the same call was repeated and the turn stopped";
 
 /// How a repeated answer opens, so the loop can tell one when it sees it again.
 const SAID_BEFORE: &str = "you already ran this and nothing has been written since, so \
@@ -731,6 +724,8 @@ struct Completion {
     usage: Option<Usage>,
     /// The most tokens the answer was allowed.
     limit: usize,
+    /// Whether the stream was cut because its text repeated itself.
+    looped: bool,
 }
 
 pub struct AgentConfig {
@@ -842,6 +837,8 @@ pub struct TurnTally {
     pub changes: usize,
     /// Every call this turn has asked for, by its name and arguments.
     pub asked: std::collections::HashSet<String>,
+    /// How many times in a row the turn has made the same call.
+    pub same_call: crate::agent::loops::CallStreak,
 }
 
 impl TurnTally {
@@ -1036,10 +1033,6 @@ pub struct Agent {
     pub learned_window: Option<(String, usize)>,
     /// The model the server was last asked about, so each model is asked once.
     pub window_asked_for: Option<String>,
-    /// Steps in a row where every tool call failed and nothing was written.
-    pub barren: u32,
-    /// Calls that failed in this turn, however they were spread across its steps.
-    pub failures: u32,
     /// Answers that came from a guess rather than from the model having asked before.
     ///
     /// Served plainly: a model that is handed what it was about to ask for is not repeating itself,
@@ -1953,8 +1946,6 @@ impl Agent {
         }
         self.repeats.clear();
         self.from_guess.clear();
-        self.barren = 0;
-        self.failures = 0;
 
         // The cap on what a policy may grant is about one piece of work, so it starts again with
         // each turn rather than running out over a session.
@@ -2313,6 +2304,12 @@ impl Agent {
                     return Ok(());
                 }
             };
+            if completion.looped {
+                self.close_step(record);
+                let why = format!("{LOOP_IN_TEXT}{}", self.undo_hint());
+                self.abandon(&events, &why).await;
+                return Ok(());
+            }
 
             // The server's count is the only tokenizer this client can reach, so it is what the
             // chars-per-token estimate is corrected against.
@@ -2551,12 +2548,42 @@ impl Agent {
             // Whether a call of this step ran.
             let mut calls_ran = false;
 
-            // Whether this step got anywhere.
-            // A call that failed learned nothing, and a call already answered this turn learned
-            // nothing either: the memo saves the work but not the round trip, and a model asking
-            // the same question every step will do it until the step limit.
-            let mut called = 0usize;
-            let mut fruitless = 0usize;
+            // Each call counts toward the run of identical calls, in the order the model made them.
+            // The call that reaches the threshold ends the turn before any call of the step runs.
+            // The call that reaches the reminder point gets the reminder with its result.
+            let mut reminders: std::collections::HashMap<String, String> = Default::default();
+            let mut looped = None;
+            for call in &turn.calls {
+                let count = self.this_turn.same_call.record(&repeat_key(call));
+                if count >= crate::agent::loops::TOOL_CALL_LOOP_THRESHOLD {
+                    looped = Some(call.name.clone());
+                    break;
+                }
+                if count == crate::agent::loops::IDENTICAL_CALL_REMINDER_AT {
+                    reminders.insert(
+                        call.id.clone(),
+                        crate::agent::loops::identical_call_reminder(&call.name, count),
+                    );
+                }
+            }
+            if let Some(name) = looped {
+                // Every call of the assistant message gets a result, so the history stays whole.
+                for call in &turn.calls {
+                    self.session
+                        .push(Message::tool(LOOP_CALL_NOT_RUN, call.id.clone()));
+                }
+                self.close_step(record);
+                let back = self.undo_hint();
+                self.abandon(
+                    &events,
+                    &format!(
+                        "stopped: {name} was called {} times in a row with the same arguments.{back}",
+                        crate::agent::loops::TOOL_CALL_LOOP_THRESHOLD
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
             // A file changed with no new error from its check.
             let mut changed = false;
             let mut explored = false;
@@ -2712,11 +2739,10 @@ impl Agent {
 
                 record.after.tool_ms += ran_at.elapsed().as_millis() as u64;
                 self.spend.tool_ms += ran_at.elapsed().as_millis() as u64;
-                for (call, (result, took, origin)) in run.into_iter().zip(results) {
-                    called += 1;
-                    let repeated = result.content.starts_with(SAID_BEFORE);
-                    fruitless += usize::from(result.is_error || repeated);
-                    self.failures += u32::from(result.is_error);
+                for (call, (mut result, took, origin)) in run.into_iter().zip(results) {
+                    if let Some(reminder) = reminders.remove(&call.id) {
+                        result.content = format!("{}\n\n{reminder}", result.content);
+                    }
                     let key = repeat_key(&call);
                     let _ = events
                         .send(AgentEvent::ToolResult {
@@ -2825,11 +2851,6 @@ impl Agent {
                 self.this_turn.continued = 0;
                 self.this_turn.resumed = 0;
             }
-            if called > 0 && called == fruitless {
-                self.barren += 1;
-            } else {
-                self.barren = 0;
-            }
             if changed {
                 self.this_turn.first_change.get_or_insert(step + 1);
                 self.this_turn.last_change = step + 1;
@@ -2839,40 +2860,7 @@ impl Agent {
                 self.this_turn.last_progress = step + 1;
             }
             self.reconsider_model(&record, &events).await;
-            let barren = self.barren;
-            let tools = record.after.tools.join(", ");
             self.close_step(record);
-            // 2 shapes of the same thing.
-            // A run of steps where nothing worked at all, and a turn that keeps failing here and
-            // there without ever changing anything: the second is what a model that corrupts its
-            // own arguments looks like, and it never trips the first.
-            let stuck = if barren >= BARREN_STEPS {
-                Some(format!("{barren} steps in a row that got nowhere"))
-            } else if self.failures >= FAILED_CALLS && self.this_turn.files.is_empty() {
-                Some(format!(
-                    "{} calls failed and nothing has changed",
-                    self.failures
-                ))
-            } else {
-                None
-            };
-            if let Some(why) = stuck {
-                // A turn that changed something before it lost its way left the change behind, and
-                // the way back is worth naming while it is still the last one.
-                let back = if self.this_turn.files.is_empty() {
-                    String::new()
-                } else {
-                    " /undo puts back what it changed.".to_string()
-                };
-                let _ = events
-                    .send(AgentEvent::Notice(format!(
-                        "stopped: {why} (last: {tools}). Say what to do differently.{back}"
-                    )))
-                    .await;
-                self.end_turn(&events, Some(crate::sound::Outcome::Error))
-                    .await;
-                return Ok(());
-            }
         }
         unreachable!("the step loop ends only by returning")
     }
@@ -2883,8 +2871,7 @@ impl Agent {
     /// Otherwise the turn stops after as many steps without progress as it took to make its
     /// first change.
     /// A step makes progress when it changes a file or makes a call the turn has not made.
-    /// A turn that has changed nothing yet is stopped by the window and by the rules for a turn
-    /// that gets nowhere.
+    /// A turn that has changed nothing yet is stopped by the window and by loop detection.
     fn out_of_steps(&self, step: usize) -> Option<String> {
         if !self.cfg.steps_by_progress {
             return (step >= self.cfg.max_steps)
@@ -2923,6 +2910,14 @@ impl Agent {
                  Change it with edit_file or edit_lines, a few lines at a time."
             )
         })
+    }
+
+    /// The way back from a stopped turn that changed files, or nothing when it changed none.
+    fn undo_hint(&self) -> &'static str {
+        match self.this_turn.files.is_empty() {
+            true => "",
+            false => " /undo puts back what it changed.",
+        }
     }
 
     async fn stop_on_steps(&mut self, events: &mpsc::Sender<AgentEvent>, why: String) {
@@ -3745,6 +3740,9 @@ impl Agent {
         // Said once each: the phase is what the status line holds until the next one, not a line
         // per token.
         let (mut answering, mut thinking) = (false, false);
+        // The answer under the native protocol and the reasoning are compared for repeated text.
+        // The envelope holds tool arguments and is not compared.
+        let mut content = crate::agent::loops::ContentLoop::default();
         // The first piece is waited for differently from the ones after it: reading the prompt
         // takes as long as the prompt is long, and a stall is a stall whatever was asked.
         let mut patience = first_token_timeout(self.session.size_chars());
@@ -3785,6 +3783,7 @@ impl Agent {
                         answering = true;
                         let _ = events.send(AgentEvent::Phase(Phase::Answering)).await;
                     }
+                    out.looped = native && content.answer(&p);
                     out.text.push_str(&p);
                     let _ = events.send(AgentEvent::AssistantDelta(p)).await;
                 }
@@ -3796,10 +3795,15 @@ impl Agent {
                         thinking = true;
                         let _ = events.send(AgentEvent::Phase(Phase::Thinking)).await;
                     }
+                    out.looped = content.reasoning(&p);
                     out.reasoning.push_str(&p);
                     let _ = events.send(AgentEvent::Reasoning(p)).await;
                 }
-                StreamEvent::Call(delta) => out.calls.push(delta),
+                // A tool call starts the comparison of the text again.
+                StreamEvent::Call(delta) => {
+                    content.reset();
+                    out.calls.push(delta);
+                }
                 StreamEvent::End {
                     finish_reason,
                     usage,
@@ -3807,6 +3811,9 @@ impl Agent {
                     out.finish_reason = finish_reason.or(out.finish_reason);
                     out.usage = usage.or(out.usage);
                 }
+            }
+            if out.looped {
+                break;
             }
         }
         Ok(out)
@@ -4310,8 +4317,6 @@ mod tests {
             learn_window: false,
             learned_window: None,
             window_asked_for: None,
-            barren: Default::default(),
-            failures: Default::default(),
             from_guess: Default::default(),
             repeats: Default::default(),
             before_plan: None,
@@ -6050,35 +6055,43 @@ mod tests {
         assert!(!last.content.contains("you already ran this"), "{last:?}");
     }
 
-    /// A model that corrupts its own arguments alternates between calls that work and calls that
-    /// cannot, so it never gets nowhere 3 steps running.
-    /// What it never does is change anything.
+    /// Failed calls go back to the model as results.
+    /// Failures with different arguments never stop the turn by themselves.
     #[tokio::test]
-    async fn a_turn_that_keeps_failing_and_changes_nothing_is_given_back() {
+    async fn failed_calls_with_different_arguments_do_not_stop_the_turn() {
         let h = Harness::new(Answer::Yes);
         let mut answers = Vec::new();
         for i in 0..8 {
-            h.write(&format!("f{i}.txt"), "one");
-            // Each miss and each hit is a call of its own, so nothing is a repeat.
-            for path in [format!("nope{i}.rs"), format!("f{i}.txt")] {
-                answers.push(sse(&[
-                    &format!(
-                        r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c{i}","function":{{"name":"read_file","arguments":"{{\"path\": \"{path}\"}}"}}}}]}}}}]}}"#
-                    ),
-                    r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-                ]));
-            }
+            answers.push(sse(&[
+                &format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c{i}","function":{{"name":"read_file","arguments":"{{\"path\": \"nope{i}.rs\"}}"}}}}]}}}}]}}"#
+                ),
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            ]));
         }
+        answers.push(sse(&[
+            r#"{"choices":[{"delta":{"content":"none of them exist"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        ]));
         let backend = fake_backend(answers).await;
         let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
         agent.cfg.max_steps = 20;
         let events = drive(&mut agent, "find it").await;
 
+        let failed = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolResult { output, .. } if output.is_error))
+            .count();
+        assert_eq!(failed, 8, "every failed call went back to the model");
         assert!(
-            events.iter().any(|e| matches!(e, AgentEvent::Notice(n)
-                if n.contains("nothing has changed"))),
-            "the turn ran to the step limit"
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("stopped"))),
+            "{events:?}"
         );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AssistantText(t) if t == "none of them exist")));
     }
 
     #[test]
@@ -6404,11 +6417,10 @@ mod tests {
         assert!(!asks_about_the_project("write me a haiku"));
     }
 
-    /// A model asking the same question every step learns nothing each time.
-    /// The memo saves the work.
-    /// Only stopping saves the round trip.
+    /// The same call with the same arguments, 5 times in a row, stops the turn.
+    /// The 5th call does not run, and the 3rd result carries a reminder.
     #[tokio::test]
-    async fn a_turn_that_only_repeats_itself_is_given_back() {
+    async fn five_identical_calls_stop_the_turn() {
         let h = Harness::new(Answer::Yes);
         h.write("a.txt", "one");
         let again = || {
@@ -6423,43 +6435,93 @@ mod tests {
         agent.cfg.max_steps = 16;
         let events = drive(&mut agent, "read a.txt").await;
 
-        let reads = events
+        let reads: Vec<&ToolOutput> = events
             .iter()
-            .filter(|e| matches!(e, AgentEvent::ToolResult { name, .. } if name == "read_file"))
-            .count();
-        // The first read, then 3 that got nowhere.
-        assert_eq!(reads, 4, "the turn kept asking");
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult { name, output, .. } if name == "read_file" => Some(output),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads.len(), 4, "the 5th identical call ran");
+        assert!(
+            reads[2].content.contains("3 times in a row"),
+            "{:?}",
+            reads[2]
+        );
+        assert!(
+            !reads[1].content.contains("times in a row"),
+            "{:?}",
+            reads[1]
+        );
         assert!(
             events.iter().any(|e| matches!(e, AgentEvent::Notice(n)
-                if n.contains("got nowhere"))),
+                if n.starts_with("stopped") && n.contains("5 times in a row"))),
             "the user was not told why it stopped"
         );
     }
 
-    /// A model repeating a broken idea costs a full context read per step. 3 steps where nothing
-    /// worked is enough to hand the turn back.
+    /// 4 identical calls and then a different one are not a loop.
     #[tokio::test]
-    async fn a_turn_where_nothing_works_is_given_back() {
+    async fn four_identical_calls_then_a_different_one_do_not_stop() {
         let h = Harness::new(Answer::Yes);
-        let miss = || {
+        h.write("a.txt", "one");
+        h.write("b.txt", "two");
+        let read = |path: &str| {
             sse(&[
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"read_file","arguments":"{\"path\": \"nope.rs\"}"}}]}}]}"#,
+                &format!(
+                    r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"c","function":{{"name":"read_file","arguments":"{{\"path\": \"{path}\"}}"}}}}]}}}}]}}"#
+                ),
                 r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
             ])
         };
-        let backend = fake_backend(vec![miss(), miss(), miss(), miss(), miss()]).await;
+        let backend = fake_backend(vec![
+            read("a.txt"),
+            read("a.txt"),
+            read("a.txt"),
+            read("a.txt"),
+            read("b.txt"),
+            read("a.txt"),
+            sse(&[
+                r#"{"choices":[{"delta":{"content":"done"}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            ]),
+        ])
+        .await;
         let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
-        let events = drive(&mut agent, "read nope.rs").await;
+        agent.cfg.max_steps = 16;
+        let events = drive(&mut agent, "read them").await;
 
-        let calls = events
+        let reads = events
             .iter()
-            .filter(|e| matches!(e, AgentEvent::ToolResult { .. }))
+            .filter(|e| matches!(e, AgentEvent::ToolResult { name, .. } if name == "read_file"))
             .count();
-        assert_eq!(calls, 3, "the turn ran past the point of trying");
+        assert_eq!(reads, 6, "a call was held back");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::Notice(n) if n.starts_with("stopped"))),
+            "{events:?}"
+        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AssistantText(t) if t == "done")));
+    }
+
+    /// An answer that streams the same text again and again stops the turn.
+    #[tokio::test]
+    async fn an_answer_that_repeats_its_text_stops_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        let piece = r#"{"choices":[{"delta":{"content":"I will check the file once more. "}}]}"#;
+        let mut chunks = vec![piece; 60];
+        chunks.push(r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#);
+        let backend = fake_backend(vec![sse(&chunks)]).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "check it").await;
+
         assert!(
             events.iter().any(|e| matches!(e, AgentEvent::Notice(n)
-                if n.contains("got nowhere"))),
-            "the user was not told why it stopped"
+                if n.starts_with("stopped") && n.contains("repeating the same text"))),
+            "{events:?}"
         );
     }
 

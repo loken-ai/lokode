@@ -6,3 +6,6 @@ Third-party material built into the binary:
   taken from the language collection of the shiki project. 272 are under the MIT licence,
   three under Apache-2.0 and one under Apache-2.0 WITH LLVM-exception. syntaxmate's
   THIRD_PARTY_LICENSES.md names each grammar with its licence and copyright holders.
+- The loop detection in src/agent/loops.rs follows the loop detection service of Qwen Code
+  (https://github.com/QwenLM/qwen-code), under Apache-2.0, copyright 2025 Google LLC and
+  the Qwen Team: its thresholds, its chunking and the wording of its reminder.

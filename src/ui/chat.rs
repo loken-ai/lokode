@@ -1053,7 +1053,7 @@ mod tests {
             "backend error: connection refused"
         ));
         assert!(says_something_went_wrong(
-            "stopped: 3 steps in a row that got nowhere"
+            "stopped: read_file was called 5 times in a row with the same arguments."
         ));
         assert!(!says_something_went_wrong(
             "12s · 2 step(s) · nothing changed"

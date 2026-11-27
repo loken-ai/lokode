@@ -294,8 +294,6 @@ impl Tool for Delegate {
             learn_window: false,
             learned_window: None,
             window_asked_for: None,
-            barren: Default::default(),
-            failures: Default::default(),
             from_guess: Default::default(),
             repeats: Default::default(),
             before_plan: None,
