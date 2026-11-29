@@ -39,6 +39,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Shell: let the system kill a command rather than the session when memory runs out.
 - Interface: count a first run of a command as progress when no step limit is set.
 - Tools: read the places a coloured build output names after a write.
+- Web fetch: keep the 2 ends of a long page and name a missing address.
 
 ## [0.5.1] - 2026-11-20
 

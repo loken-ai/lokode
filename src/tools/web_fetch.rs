@@ -21,6 +21,10 @@ const MAX_HOPS: usize = 5;
 /// does nothing about a server that offers a body of any size.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
+/// What an address that does not exist is answered with.
+const GONE: &str = "\nThis address does not exist. Another guessed address will not find the \
+                    fact: search the project, or decide it and say so.";
+
 pub struct WebFetch;
 
 #[derive(Deserialize)]
@@ -34,7 +38,10 @@ impl Tool for WebFetch {
         "web_fetch"
     }
     fn description(&self) -> &str {
-        "GET a URL and return the response body (text). Requires user approval (network egress)."
+        "GET a URL and return the response body (text). For a fact the task and the project do \
+         not hold, at an address the task, the project or a search result gave: a guessed \
+         address usually does not exist. A long page comes back as its first and last lines. \
+         Requires user approval (network egress)."
     }
 
     fn args_schema(&self) -> Value {
@@ -140,8 +147,17 @@ impl Tool for WebFetch {
             break;
         }
 
-        let text = ctx.clamp(strip_html(&body));
-        Ok(ToolOutput::ok(format!("status: {status}\n\n{text}")))
+        // A page takes the step's share of the window, as a file read without a range does.
+        let text = ctx.clamp(crate::tools::text::ends_of(
+            strip_html(&body),
+            ctx.step_share_chars,
+            "fetch a narrower page to see them.",
+        ));
+        let gone = match status {
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE => GONE,
+            _ => "",
+        };
+        Ok(ToolOutput::ok(format!("status: {status}{gone}\n\n{text}")))
     }
 }
 
@@ -468,6 +484,54 @@ mod tests {
             "unexpected message: {}",
             out.content
         );
+    }
+
+    /// An address that does not exist says so, and says that guessing another will not help.
+    #[tokio::test]
+    async fn an_address_that_does_not_exist_says_so() {
+        let port = serve_once(
+            "HTTP/1.1 404 Not Found\r\n\
+             Content-Length: 9\r\n\r\n\
+             not found",
+        )
+        .await;
+        let ctx = test_ctx(&["127.0.0.1"]);
+        let out = WebFetch
+            .run(
+                &ctx,
+                json!({ "url": format!("http://127.0.0.1:{port}/guess") }),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.starts_with("status: 404"), "{}", out.content);
+        assert!(out.content.contains(GONE), "{}", out.content);
+    }
+
+    /// A long page takes the step's share, as a file read without a range does: its 2 ends.
+    #[tokio::test]
+    async fn a_long_page_takes_the_steps_share() {
+        let body: String = (0..2000).map(|i| format!("line {i}\n")).collect();
+        let response: &'static str = Box::leak(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        );
+        let port = serve_once(response).await;
+        let mut ctx = test_ctx(&["127.0.0.1"]);
+        ctx.max_output_chars = body.len() * 2;
+        ctx.step_share_chars = 1000;
+        let out = WebFetch
+            .run(&ctx, json!({ "url": format!("http://127.0.0.1:{port}/") }))
+            .await
+            .unwrap();
+        // The text of a page comes back on one line, so it is cut by characters.
+        assert!(out.content.contains("line 0 "), "{}", out.content);
+        assert!(out.content.contains("line 1999"), "{}", out.content);
+        assert!(!out.content.contains("line 1000 "), "{}", out.content);
+        assert!(out.content.len() < 1500, "{} characters", out.content.len());
+        assert!(!out.content.contains(GONE));
     }
 
     /// A response that is not a redirect still has to come back intact.
