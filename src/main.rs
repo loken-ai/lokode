@@ -67,6 +67,7 @@ struct Cli {
     /// Stop each turn at this many steps.
     /// Unset, a turn goes on while it changes files or makes calls it has not made, and stops
     /// after as many steps without either as its first change took.
+    /// A turn told it has changed nothing stops after as many steps again without a change.
     #[arg(long)]
     max_steps: Option<usize>,
 

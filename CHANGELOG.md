@@ -28,6 +28,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Agent: stop a turn on a loop of identical calls or text, not on failed calls.
 - Agent: ask for the edit once it is known, and for the project before the web.
 - Context: compact the history once re-reading it costs more than compacting it.
+- Agent: warn a turn that has changed nothing once its oldest results are elided.
 
 ### Fixed
 

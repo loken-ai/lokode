@@ -26,6 +26,7 @@ Plugins add commands, agents, skills, hooks, tool servers and language servers, 
 lokode reads, searches and edits files under one root, runs commands in a sandbox and asks a language server.  
 Without `--max-steps`, a turn goes on while it changes files or makes calls it has not made.  
 It stops after as many steps without either as its first change took, or when its own steps no longer fit the window.  
+A turn that has changed nothing is told so when its oldest results are first elided.  
 `--max-steps` stops each turn at that many steps.  
 A turn also stops on a loop: the same tool call with the same arguments 5 times in a row, or an answer that streams the same text over and over.  
 A call that fails goes back to the model as its result and never stops a turn by itself.

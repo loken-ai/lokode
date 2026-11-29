@@ -706,6 +706,16 @@ fn resume_request(lead: &str, answer: &str) -> String {
     )
 }
 
+/// What a turn that has changed nothing is told when its reading is first elided.
+fn unchanged_note(steps: usize) -> String {
+    format!(
+        "This turn has taken {steps} steps and changed no file. The oldest results were elided to \
+         keep the history quick to re-read. If you know what to change, change it now with \
+         edit_file or edit_lines. Otherwise read only what the change still lacks, or say what is \
+         missing."
+    )
+}
+
 /// When reading gives way to a change.
 const READ_THEN_CHANGE: &str = "Read what the change needs, then make it. Once you know which \
                                 lines to change, change them, and read further only for what \
@@ -852,6 +862,8 @@ pub struct TurnTally {
     pub last_progress: usize,
     /// How many steps of the turn changed a file.
     pub changes: usize,
+    /// How many steps the turn had taken when it was told it had changed nothing.
+    pub told_unchanged: Option<usize>,
     /// Every call this turn has asked for, by its name and arguments.
     pub asked: std::collections::HashSet<String>,
     /// How many times in a row the turn has made the same call.
@@ -2174,6 +2186,23 @@ impl Agent {
                         .await;
                 }
             }
+            // A turn that has changed nothing is told so once, when its reading is first elided.
+            if elided > 0
+                && step > 0
+                && self.this_turn.first_change.is_none()
+                && self.this_turn.told_unchanged.is_none()
+            {
+                self.this_turn.told_unchanged = Some(step);
+                let note = unchanged_note(step);
+                if !self.session.note_on_last_result(&note) {
+                    self.session.push(Message::user(note));
+                }
+                let _ = events
+                    .send(AgentEvent::Notice(format!(
+                        "{step} steps without a change; telling the model"
+                    )))
+                    .await;
+            }
             if dropped > 0 && !self.cfg.hooks.compact.is_empty() {
                 use crate::agent::hooks::{run_all, said, Event};
                 let rans = run_all(
@@ -2962,9 +2991,9 @@ impl Agent {
             return (step >= self.cfg.max_steps)
                 .then(|| format!("stopped after {step} steps (max_steps)"));
         }
+        let first = self.this_turn.first_change?;
         // The turn has as long as its first change took, or as long as a change has taken it on
         // average so far: a turn whose changes come slowly gets the steps they take.
-        let first = self.this_turn.first_change?;
         let average = self
             .this_turn
             .last_change
@@ -4664,7 +4693,7 @@ mod tests {
     }
 
     /// A history whose re-reading costs more than compacting it is compacted, far inside the
-    /// window.
+    /// window, and a turn that has changed nothing is told so.
     #[tokio::test]
     async fn a_history_that_costs_more_to_reread_than_to_compact_is_compacted() {
         let h = Harness::new(Answer::Yes);
@@ -4707,6 +4736,64 @@ mod tests {
         assert!(elided(&seen[5]) > 0);
         // The window was nowhere near full.
         assert!(agent.session.fullness_percent() < 50);
+        // Nothing was changed, so the model was told.
+        let last = last_message(&seen[5]);
+        assert!(
+            last["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("This turn has taken 5 steps and changed no file"),
+            "{last}"
+        );
+    }
+
+    /// A turn told it has changed nothing goes on reading until its answer.
+    #[tokio::test]
+    async fn a_turn_told_it_changed_nothing_goes_on_reading() {
+        let h = Harness::new(Answer::Yes);
+        let mut script = Vec::new();
+        for i in 0..12 {
+            h.write(&format!("f{i}.txt"), &format!("{i}").repeat(8000));
+            script.push(costly_read(i));
+        }
+        script.push(answer_step("done"));
+        let backend = fake_backend(script).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.session.set_window(131_072, 4096);
+        agent.cfg.max_steps = 16;
+        agent.cfg.steps_by_progress = true;
+        let events = drive(&mut agent, "read them").await;
+        assert_eq!(stopped(&events), None);
+        assert_eq!(backend.seen.lock().unwrap().len(), 13);
+    }
+
+    /// A turn told it has changed nothing and then changing a file goes on to its answer.
+    #[tokio::test]
+    async fn a_turn_told_it_changed_nothing_that_then_changes_a_file_goes_on() {
+        let h = Harness::new(Answer::Yes);
+        let mut script = Vec::new();
+        for i in 0..6 {
+            h.write(&format!("f{i}.txt"), &format!("{i}").repeat(8000));
+            script.push(costly_read(i));
+        }
+        script.extend(writes(1));
+        for i in 6..10 {
+            h.write(&format!("f{i}.txt"), &format!("{i}").repeat(10));
+            script.push(tool_step(
+                &format!("r{i}"),
+                "read_file",
+                serde_json::json!({"path": format!("f{i}.txt")}),
+            ));
+        }
+        script.push(answer_step("done"));
+        let backend = fake_backend(script).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.session.set_window(131_072, 4096);
+        agent.cfg.max_steps = 16;
+        agent.cfg.steps_by_progress = true;
+        let events = drive(&mut agent, "read them, then write").await;
+        assert_eq!(stopped(&events), None);
+        assert_eq!(backend.seen.lock().unwrap().len(), 12);
     }
 
     /// The reasoning of a step that calls a tool goes back with the call, so the next step reads

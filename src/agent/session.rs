@@ -288,6 +288,20 @@ impl Session {
         self.history.insert(0, Message::system(prompt));
     }
 
+    /// Add `note` to the newest message when it is a tool result, and say whether it was.
+    ///
+    /// A note on a result the server has not read yet leaves the prefix it holds unchanged.
+    /// The transcript keeps the result as the tool returned it.
+    pub fn note_on_last_result(&mut self, note: &str) -> bool {
+        match self.history.last_mut() {
+            Some(m) if m.role == "tool" => {
+                m.content = format!("{}\n\n{note}", m.content);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn push(&mut self, m: Message) {
         if let Some(t) = &self.transcript {
             t.append(Record::Message(m.clone()));
@@ -1298,6 +1312,17 @@ mod context_tests {
             .iter()
             .filter(|m| m.role == "assistant")
             .all(|m| m.reasoning_content.is_some()));
+    }
+
+    /// A note joins a result the server has not read yet, and goes nowhere else.
+    #[test]
+    fn a_note_joins_only_a_tool_result() {
+        let mut s = Session::new("sys".into(), 8192, 0);
+        s.push(Message::user("ask"));
+        assert!(!s.note_on_last_result("note"));
+        step(&mut s, "c1", "read_file", r#"{"path": "a.rs"}"#, "text");
+        assert!(s.note_on_last_result("note"));
+        assert_eq!(s.history.last().unwrap().content, "text\n\nnote");
     }
 
     /// Test that size_chars counts function.arguments length.
