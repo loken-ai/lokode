@@ -296,6 +296,7 @@ impl Tool for Delegate {
             window_asked_for: None,
             from_guess: Default::default(),
             repeats: Default::default(),
+            reread: Default::default(),
             before_plan: None,
             history: Default::default(),
             escalated_from: None,

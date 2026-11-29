@@ -497,6 +497,7 @@ pub async fn boot(cfg: &AppConfig) -> Result<Booted> {
         window_asked_for: None,
         from_guess: Default::default(),
         repeats: Default::default(),
+        reread: Default::default(),
         before_plan: None,
         // What this project has taught about each model, from the writes that did and did
         // not check out.

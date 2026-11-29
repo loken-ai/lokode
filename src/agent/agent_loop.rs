@@ -11,7 +11,7 @@ use crate::agent::protocol::{
     calls_in_reasoning, looks_like_a_call, CallAccumulator, ModelTurn, ResolvedCall, ToolProtocol,
     TurnEnvelope,
 };
-use crate::agent::session::Session;
+use crate::agent::session::{Session, COMPACT_TO};
 use crate::agent::speaker;
 use crate::backend::client::{ChunkStream, StreamEvent, UNSUPPORTED_NATIVE_TOOLS};
 use crate::backend::provider::{Provider, TurnRequest};
@@ -741,6 +741,8 @@ struct Completion {
     limit: usize,
     /// Whether the stream was cut because its text repeated itself.
     looped: bool,
+    /// Seconds from the request to the first piece of the answer.
+    first_token_secs: Option<f64>,
 }
 
 pub struct AgentConfig {
@@ -1060,6 +1062,8 @@ pub struct Agent {
     /// The answer cannot have changed: it is cleared the moment anything writes, so what is served
     /// from here is what running it would return.
     pub repeats: std::collections::HashMap<String, ToolOutput>,
+    /// What re-reading the history has cost on the server, which says when compacting it pays.
+    pub reread: crate::agent::reread::Reread,
     /// The model the session was on when planning began, to be given back on leaving it.
     pub before_plan: Option<String>,
     /// What each model has managed in this project, learned from the writes that did and did not
@@ -1220,7 +1224,11 @@ impl Agent {
             let share = (chars * 100).checked_div(size).unwrap_or(0);
             lines.push(format!("  {share:>3}%  {kind}"));
         }
-        lines.push("past 100% the oldest steps are elided; /compact does it now".to_string());
+        lines.push(
+            "past 100%, or once re-reading costs more than compacting, the oldest steps are \
+             elided; /compact does it now"
+                .to_string(),
+        );
         lines.join("\n")
     }
 
@@ -1479,6 +1487,8 @@ impl Agent {
         self.ctx.max_output_chars = crate::agent::session::tool_output_chars(context, reserve);
         // The next answer settles what this model is really served with.
         self.window_in_use = context;
+        // Another model reads its prompt at another rate.
+        self.reread.forget();
     }
 
     /// Answer one control request.
@@ -2116,6 +2126,13 @@ impl Agent {
             }
             let _ = events.send(AgentEvent::Phase(Phase::Preparing)).await;
             self.carry_tasks().await;
+            // Re-reading the history has cost what compacting it costs: the history is held under
+            // its present size for this compaction.
+            let due = self.reread.due(COMPACT_TO);
+            if due {
+                self.session.hold_under_current_size();
+            }
+            let before_chars = self.session.size_chars();
             // A turn left to its progress stops before compaction would cut its own steps.
             if self.cfg.steps_by_progress {
                 let from = self
@@ -2126,17 +2143,37 @@ impl Agent {
                     .unwrap_or(1);
                 self.session.lighten(from);
                 if self.session.would_cut_from(from) {
-                    self.stop_on_steps(
-                        &events,
-                        format!(
-                            "stopped after {step} steps: the turn no longer fits the context window"
-                        ),
-                    )
-                    .await;
+                    self.session.release();
+                    let why = match due {
+                        true => "its own steps cost more to re-read than compacting them saves",
+                        false => "the turn no longer fits the context window",
+                    };
+                    self.stop_on_steps(&events, format!("stopped after {step} steps: {why}"))
+                        .await;
                     return Ok(());
                 }
             }
             let dropped = self.session.compact();
+            let elided = before_chars.saturating_sub(self.session.size_chars());
+            if due {
+                self.session.release();
+                tracing::info!(
+                    elided_chars = elided,
+                    dropped,
+                    saved_s = self.reread.saved(),
+                    price_s = self.reread.price(COMPACT_TO),
+                    "history compacted for its re-read cost"
+                );
+                self.reread.compacted(elided > 0);
+                if elided > 0 {
+                    let _ = events
+                        .send(AgentEvent::Notice(format!(
+                            "re-reading the history cost more than compacting it: {elided} \
+                             characters elided"
+                        )))
+                        .await;
+                }
+            }
             if dropped > 0 && !self.cfg.hooks.compact.is_empty() {
                 use crate::agent::hooks::{run_all, said, Event};
                 let rans = run_all(
@@ -2151,7 +2188,8 @@ impl Agent {
                     let _ = events.send(AgentEvent::Notice(text)).await;
                 }
             }
-            if dropped > 0 {
+            // A compaction for the re-read cost has said so already.
+            if dropped > 0 && !due {
                 tracing::warn!(
                     dropped,
                     budget_chars = self.session.budget_chars(),
@@ -2350,6 +2388,25 @@ impl Agent {
                 self.this_turn.tokens_out += usage.completion_tokens as u64;
                 self.spend.prompt_tokens += usage.prompt_tokens as u64;
                 self.spend.completion_tokens += usage.completion_tokens as u64;
+                // The server's own prompt time when it reports one, else the time to the first
+                // piece of the answer.
+                let prompt_secs = usage
+                    .loken
+                    .and_then(|l| l.prefill_ms)
+                    .map(|ms| ms / 1000.0)
+                    .or(completion.first_token_secs);
+                if let Some(prompt_secs) = prompt_secs {
+                    self.reread.observe(
+                        crate::agent::reread::Reading {
+                            prompt_tokens: usage.prompt_tokens,
+                            cached_tokens: usage
+                                .prompt_tokens_details
+                                .map_or(0, |d| d.cached_tokens),
+                            prompt_secs,
+                        },
+                        COMPACT_TO,
+                    );
+                }
                 match self.session.observe(sent_chars, usage.prompt_tokens) {
                     crate::agent::session::Observed::Quiet => {}
                     crate::agent::session::Observed::Budget(note) => {
@@ -3761,6 +3818,7 @@ impl Agent {
             r = self.backend.stream(req) => r?,
         };
 
+        let asked_at = std::time::Instant::now();
         let mut out = Completion {
             limit,
             ..Default::default()
@@ -3800,6 +3858,8 @@ impl Agent {
                 StreamEvent::Delta(_) | StreamEvent::Reasoning(_) | StreamEvent::Call(_)
             ) {
                 begun.cancel();
+                out.first_token_secs
+                    .get_or_insert_with(|| asked_at.elapsed().as_secs_f64());
             }
             match next {
                 StreamEvent::Alive => {}
@@ -4347,6 +4407,7 @@ mod tests {
             window_asked_for: None,
             from_guess: Default::default(),
             repeats: Default::default(),
+            reread: Default::default(),
             before_plan: None,
             history: Default::default(),
             escalated_from: None,
@@ -4570,6 +4631,82 @@ mod tests {
             events.push(&usage);
         }
         sse(&events)
+    }
+
+    /// What a loken server reports of a request: the prompt, what it held of it, and the
+    /// milliseconds it spent reading the rest.
+    fn usage(prompt: u32, cached: u32, prefill_ms: f64) -> Value {
+        serde_json::json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": 1,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "loken": {"prefill_ms": prefill_ms}
+        })
+    }
+
+    /// A read of `f{i}.txt` that the server reports.
+    /// The first is read cold at 1000 tokens a second, the second grows the prompt to 100000
+    /// tokens read at the same rate, and each after it costs 51 s of history alone.
+    /// A compaction to 60% costs 60 s and saves 40% of each 51 s, so it is due after 3 warm steps.
+    fn costly_read(i: usize) -> String {
+        let usage = match i {
+            0 => usage(1000, 0, 1000.0),
+            1 => usage(100_000, 1000, 99_000.0),
+            _ => usage(100_000, 100_000, 51_000.0),
+        };
+        reported_step(
+            &format!("r{i}"),
+            "read_file",
+            serde_json::json!({"path": format!("f{i}.txt")}),
+            "",
+            Some(usage),
+        )
+    }
+
+    /// A history whose re-reading costs more than compacting it is compacted, far inside the
+    /// window.
+    #[tokio::test]
+    async fn a_history_that_costs_more_to_reread_than_to_compact_is_compacted() {
+        let h = Harness::new(Answer::Yes);
+        let mut script = Vec::new();
+        for i in 0..6 {
+            h.write(&format!("f{i}.txt"), &format!("{i}").repeat(8000));
+            script.push(costly_read(i));
+        }
+        script.push(answer_step("done"));
+        let backend = fake_backend(script).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        agent.session.set_window(131_072, 4096);
+        agent.cfg.max_steps = 16;
+        agent.cfg.steps_by_progress = false;
+        let events = drive(&mut agent, "read them").await;
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n.starts_with("re-reading the history cost more than compacting it")),
+            "{:?}",
+            notices(&events)
+        );
+        let seen = backend.seen.lock().unwrap();
+        // Due after the 5th step: the 6th request carries elided results, the 5th none.
+        let elided = |req: &Value| {
+            req["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .filter(|m| {
+                    m["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("[result elided")
+                })
+                .count()
+        };
+        assert_eq!(elided(&seen[4]), 0);
+        assert!(elided(&seen[5]) > 0);
+        // The window was nowhere near full.
+        assert!(agent.session.fullness_percent() < 50);
     }
 
     /// The reasoning of a step that calls a tool goes back with the call, so the next step reads

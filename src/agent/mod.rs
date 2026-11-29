@@ -10,6 +10,7 @@ pub mod loops;
 pub mod mentions;
 pub mod protocol;
 pub mod repairs;
+pub mod reread;
 pub mod retrieve;
 pub mod roles;
 pub mod session;

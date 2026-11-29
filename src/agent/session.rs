@@ -31,7 +31,7 @@ const MAX_RATIO: f64 = 8.0;
 /// Compacting invalidates the server's prefix cache, so the whole prompt is processed again.
 /// Trimming to just under the line makes the next step cross it and pay that cost again.
 /// Trimming well under it lets several steps fit before the next compaction.
-const COMPACT_TO: f64 = 0.6;
+pub(crate) const COMPACT_TO: f64 = 0.6;
 
 /// How much of a new observation to believe.
 /// Each request's ratio varies with what is in the history, so corrections are smoothed.
@@ -115,6 +115,11 @@ pub struct Session {
     transcript: Option<Transcript>,
     /// What the elision note carries besides saying so.
     carry: Option<String>,
+    /// Characters the history is held under for one compaction, below the window's budget.
+    ///
+    /// Set when re-reading the history costs more than compacting it.
+    /// The budget is the lower of the 2 while it is set.
+    held: Option<usize>,
 }
 
 /// The most of the window the answer may be promised, as a fraction of it.
@@ -192,6 +197,7 @@ impl Session {
             chars_per_token: CHARS_PER_TOKEN as f64,
             transcript: None,
             carry: None,
+            held: None,
         }
     }
 
@@ -321,7 +327,25 @@ impl Session {
 
     /// Characters the history may currently occupy.
     pub fn budget_chars(&self) -> usize {
-        self.budget_chars
+        self.budget()
+    }
+
+    /// The window's budget, or the hold under it while one is set.
+    fn budget(&self) -> usize {
+        self.held
+            .map_or(self.budget_chars, |held| held.min(self.budget_chars))
+    }
+
+    /// Hold the history under its present size until [`Session::release`].
+    ///
+    /// The next compaction then takes it down to `COMPACT_TO` of that size, whatever the window.
+    pub fn hold_under_current_size(&mut self) {
+        self.held = Some(self.size_chars().saturating_sub(1));
+    }
+
+    /// Give the window's budget back.
+    pub fn release(&mut self) {
+        self.held = None;
     }
 
     /// How full the window is, as a percentage of the budget.
@@ -461,10 +485,10 @@ impl Session {
     /// Compaction drops whole earlier turns first, down to a share of the budget.
     /// Only what is still over that share costs the messages from `from` on.
     pub fn would_cut_from(&self, from: usize) -> bool {
-        if self.budget_chars == 0 || self.size_chars() <= self.budget_chars {
+        if self.budget() == 0 || self.size_chars() <= self.budget() {
             return false;
         }
-        let target = (self.budget_chars as f64 * COMPACT_TO) as usize;
+        let target = (self.budget() as f64 * COMPACT_TO) as usize;
         let kept: usize = self
             .history
             .iter()
@@ -510,10 +534,10 @@ impl Session {
     /// The last `KEEP_RECENT` messages are never touched.
     pub fn lighten(&mut self, from: usize) -> usize {
         let start = self.size_chars();
-        if self.budget_chars == 0 || start <= self.budget_chars {
+        if self.budget() == 0 || start <= self.budget() {
             return 0;
         }
-        let target = (self.budget_chars as f64 * COMPACT_TO) as usize;
+        let target = (self.budget() as f64 * COMPACT_TO) as usize;
         let calls = self.calls_answered();
         let end = self.history.len().saturating_sub(KEEP_RECENT);
         let old: Vec<usize> = (from.max(1)..end)
@@ -574,10 +598,10 @@ impl Session {
     /// again.
     /// Trimming well past the line makes compaction rare.
     pub fn compact(&mut self) -> usize {
-        if self.budget_chars == 0 || self.size_chars() <= self.budget_chars {
+        if self.budget() == 0 || self.size_chars() <= self.budget() {
             return 0;
         }
-        let target = (self.budget_chars as f64 * COMPACT_TO) as usize;
+        let target = (self.budget() as f64 * COMPACT_TO) as usize;
         let mut dropped = 0;
         // Whole turns first.
         // The conversation the model reads still opens on somebody asking for something.
@@ -1206,6 +1230,40 @@ mod context_tests {
         assert_eq!(s.lighten(1), 0);
         let after: Vec<String> = s.history.iter().map(|m| m.content.clone()).collect();
         assert_eq!(before, after);
+    }
+
+    /// A history held under its size is compacted far inside the window, and the window's
+    /// budget comes back once the hold is released.
+    #[test]
+    fn a_held_history_is_compacted_under_its_size_whatever_the_window() {
+        let mut s = Session::new("sys".into(), 1_000_000, 0);
+        let window_budget = s.budget_chars();
+        s.push(Message::user("ask"));
+        for i in 0..20 {
+            let args = format!(r#"{{"path": "f{i}.rs"}}"#);
+            step(
+                &mut s,
+                &format!("c{i}"),
+                "read_file",
+                &args,
+                &"x".repeat(1000),
+            );
+        }
+        // Far inside the window: nothing to do.
+        assert_eq!(s.compact(), 0);
+        let before = s.size_chars();
+        s.hold_under_current_size();
+        assert!(s.budget_chars() < before);
+        s.compact();
+        assert!(
+            s.size_chars() as f64 <= before as f64 * COMPACT_TO,
+            "{} of {before}",
+            s.size_chars()
+        );
+        // The calls stay, only their results go.
+        assert_eq!(s.history.len(), 2 + 20 * 2);
+        s.release();
+        assert_eq!(s.budget_chars(), window_budget);
     }
 
     /// Old reasoning goes after old results, and the reasoning of the last steps stays.
