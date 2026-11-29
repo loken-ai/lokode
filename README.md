@@ -30,6 +30,7 @@ It stops after as many steps without either as its first change took, or when it
 A turn also stops on a loop: the same tool call with the same arguments 5 times in a row, or an answer that streams the same text over and over.  
 A call that fails goes back to the model as its result and never stops a turn by itself.
 
+The reasoning of a step that calls a tool goes back with the call, so the next step carries on from its plan.  
 `web_fetch` brings back the 2 ends of a long page, as `read_file` does for a long file.
 
 An answer that calls no tool ends the turn, unless the model, when asked, says it has more to do.

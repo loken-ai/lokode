@@ -505,6 +505,7 @@ impl Session {
     /// Superseded results go first, oldest first: a read of a file read or changed again since,
     /// the output of a command run again since.
     /// Then any old result longer than its note.
+    /// Then the reasoning of old steps, oldest first.
     /// The calls stay, so the model still sees what it did.
     /// The last `KEEP_RECENT` messages are never touched.
     pub fn lighten(&mut self, from: usize) -> usize {
@@ -539,6 +540,15 @@ impl Session {
                     size -= content.len() - note.len();
                     self.history[at].content = note;
                 }
+            }
+        }
+        // The reasoning a later step wrote supersedes the reasoning of an earlier one.
+        for m in self.history.iter_mut().take(end).skip(from.max(1)) {
+            if size <= target {
+                break;
+            }
+            if let Some(reasoning) = m.reasoning_content.take() {
+                size -= reasoning.len();
             }
         }
         start - size
@@ -1196,6 +1206,40 @@ mod context_tests {
         assert_eq!(s.lighten(1), 0);
         let after: Vec<String> = s.history.iter().map(|m| m.content.clone()).collect();
         assert_eq!(before, after);
+    }
+
+    /// Old reasoning goes after old results, and the reasoning of the last steps stays.
+    #[test]
+    fn old_reasoning_is_elided_after_old_results() {
+        let mut s = Session::new("sys".into(), 1000, 0);
+        s.push(Message::user("ask"));
+        for i in 0..6 {
+            let call = ToolCall {
+                id: format!("c{i}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: format!(r#"{{"path": "f{i}.rs"}}"#),
+                },
+            };
+            s.push(Message::assistant_calling("", vec![call]).with_reasoning(&"r".repeat(1000)));
+            s.push(Message::tool("y".repeat(1000), format!("c{i}")));
+        }
+        assert!(s.lighten(1) > 0);
+        let end = s.history.len() - KEEP_RECENT;
+        // Every old result went before any reasoning did.
+        assert!(s.history[2..end]
+            .iter()
+            .filter(|m| m.role == "tool")
+            .all(|m| m.content.starts_with('[')));
+        assert!(s.history[2..end]
+            .iter()
+            .any(|m| m.role == "assistant" && m.reasoning_content.is_none()));
+        // The steps being carried on from keep their reasoning.
+        assert!(s.history[end..]
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .all(|m| m.reasoning_content.is_some()));
     }
 
     /// Test that size_chars counts function.arguments length.

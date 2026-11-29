@@ -2426,7 +2426,9 @@ impl Agent {
             // An answer with neither text nor a call stopped short as a cut one did.
             let empty = turn.calls.is_empty() && turn.text.trim().is_empty() && !restate;
             // The reasoning of an answer cut short goes back with it, for the model to resume from.
-            let reasoning = (cut || empty).then_some(reasoning.as_str());
+            // The reasoning of a step that calls tools goes back with its calls: it holds the plan
+            // the next step carries on from.
+            let reasoning = (cut || empty || !turn.calls.is_empty()).then_some(reasoning.as_str());
             self.record_assistant_turn(&turn, reasoning)?;
 
             if turn.calls.is_empty() {
@@ -4514,6 +4516,67 @@ mod tests {
             &chunk,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
         ])
+    }
+
+    /// A step calling `name`, with the reasoning before the call and the usage a server reports
+    /// after it.
+    fn reported_step(
+        id: &str,
+        name: &str,
+        args: Value,
+        reasoning: &str,
+        usage: Option<Value>,
+    ) -> String {
+        let think = serde_json::json!({"choices": [{"delta": {"reasoning_content": reasoning}}]})
+            .to_string();
+        let chunk = serde_json::json!({"choices": [{"delta": {"tool_calls": [{"index": 0,
+            "id": id, "function": {"name": name, "arguments": args.to_string()}}]}}]})
+        .to_string();
+        let usage = usage
+            .map(|u| serde_json::json!({"choices": [], "usage": u}).to_string())
+            .unwrap_or_default();
+        let mut events = vec![
+            think.as_str(),
+            chunk.as_str(),
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ];
+        if !usage.is_empty() {
+            events.push(&usage);
+        }
+        sse(&events)
+    }
+
+    /// The reasoning of a step that calls a tool goes back with the call, so the next step reads
+    /// the plan it carries on from.
+    #[tokio::test]
+    async fn the_reasoning_of_a_step_that_calls_goes_back_with_it() {
+        let h = Harness::new(Answer::Yes);
+        h.write("a.txt", "text");
+        let script = vec![
+            reported_step(
+                "r1",
+                "read_file",
+                serde_json::json!({"path": "a.txt"}),
+                "The plan: read a.txt, then change its first line.",
+                None,
+            ),
+            answer_step("done"),
+        ];
+        let backend = fake_backend(script).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        drive(&mut agent, "change a.txt").await;
+        let seen = backend.seen.lock().unwrap();
+        let assistant = seen[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            assistant["reasoning_content"],
+            "The plan: read a.txt, then change its first line."
+        );
     }
 
     fn answer_step(text: &str) -> String {
