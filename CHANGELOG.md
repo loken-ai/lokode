@@ -26,6 +26,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Tools: stop copying build options from the model's cargo commands into the check after a write.
 - Agent: give an answer the room the window leaves and resume one cut short.
 - Agent: stop a turn on a loop of identical calls or text, not on failed calls.
+- Agent: ask for the edit once it is known, and for the project before the web.
 
 ### Fixed
 

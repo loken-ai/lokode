@@ -706,6 +706,21 @@ fn resume_request(lead: &str, answer: &str) -> String {
     )
 }
 
+/// When reading gives way to a change.
+const READ_THEN_CHANGE: &str = "Read what the change needs, then make it. Once you know which \
+                                lines to change, change them, and read further only for what \
+                                the change still lacks.";
+
+/// Where a fact is looked for, and what to do when no source holds it.
+const PROJECT_FIRST: &str = "The task and the project hold what the work needs: search the \
+                             project before anything else. When neither gives a fact, decide it \
+                             and say so.";
+
+/// When the web is reached, said only to a model that has a tool for it.
+const WEB_LAST: &str = "Reach the web only for a fact the task and the project do not hold, at \
+                        an address the task, the project or a search result gave you, never at \
+                        one you guess.";
+
 /// How the model is told to change files, so that no answer has to hold a whole file.
 const EDIT_IN_PLACE: &str = "An answer is cut at its token limit. Change an existing file \
                              with edit_file or edit_lines, a few lines at a time, never by \
@@ -1135,11 +1150,20 @@ impl Agent {
     /// What the model is told about calling tools, before anything about this turn.
     /// `planning` says whether the tools offered only while planning are listed.
     pub(crate) fn contract(reg: &Registry, protocol: ToolProtocol, planning: bool) -> String {
+        let web = ["web_fetch", "web_search"]
+            .iter()
+            .any(|name| reg.get(name).is_some());
+        let sources = match web {
+            true => format!("{PROJECT_FIRST} {WEB_LAST}"),
+            false => PROJECT_FIRST.to_string(),
+        };
         match protocol {
             ToolProtocol::Native => format!(
                 "You are a local-first code agent driving a TUI on the user's machine.\n\
                  Call the tools you have been given to inspect and change the project.\n\
                  Stop calling tools when the task is finished or when you only need to talk.\n\
+                 {READ_THEN_CHANGE}\n\
+                 {sources}\n\
                  {EDIT_IN_PLACE}\n\
                  {NEVER_ASK}\n\n\
                  {}",
@@ -1151,6 +1175,8 @@ impl Agent {
                    {{ \"assistant_text\": \"<prose to user>\", \"tool_calls\": [ {{ \"name\": <tool>, \"arguments\": {{...}} }} ] }}\n\
                  Emit zero tool_calls when the task is finished or when you only need to talk.\n\
                  Tool results will be returned to you as role=tool messages on the next turn.\n\
+                 {READ_THEN_CHANGE}\n\
+                 {sources}\n\
                  {EDIT_IN_PLACE}\n\
                  {NEVER_ASK}\n\n\
                  {}",
