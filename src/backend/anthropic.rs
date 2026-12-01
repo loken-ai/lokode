@@ -456,6 +456,9 @@ impl Provider for AnthropicProvider {
             let events: Vec<Result<StreamEvent>> = match ev {
                 Err(e) => vec![Err(anyhow!("sse: {e}"))],
                 Ok(event) if event.event == "alive" => vec![Ok(StreamEvent::Alive)],
+                Ok(event) if event.event == "held" => {
+                    vec![Ok(crate::backend::client::held_of(&event.data))]
+                }
                 Ok(event) if event.event == "prefill" => {
                     vec![Ok(crate::backend::client::prefill_of(&event.data))]
                 }

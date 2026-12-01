@@ -7,6 +7,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 ### Added
 
 - Agent: continue a turn whose answer says the model has more to do.
+- Agent: stop a turn when a tool call the server holds repeats its text.
 - Backend: tell the model how hard to think with --effort or the effort key, low by default.
 - Backend: bound a reasoning model's thinking by the effort level.
 - Tools: show an image to a model that sees images with read_file.

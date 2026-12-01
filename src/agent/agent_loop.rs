@@ -3884,7 +3884,10 @@ impl Agent {
             let next = next?;
             if matches!(
                 next,
-                StreamEvent::Delta(_) | StreamEvent::Reasoning(_) | StreamEvent::Call(_)
+                StreamEvent::Delta(_)
+                    | StreamEvent::Reasoning(_)
+                    | StreamEvent::Call(_)
+                    | StreamEvent::Held(_)
             ) {
                 begun.cancel();
                 out.first_token_secs
@@ -3915,6 +3918,10 @@ impl Agent {
                     out.looped = content.reasoning(&p);
                     out.reasoning.push_str(&p);
                     let _ = events.send(AgentEvent::Reasoning(p)).await;
+                }
+                // The text of a call the server holds is read for loops, and is not the answer.
+                StreamEvent::Held(p) => {
+                    out.looped = native && content.answer(&p);
                 }
                 // A tool call starts the comparison of the text again.
                 StreamEvent::Call(delta) => {
@@ -6830,6 +6837,33 @@ mod tests {
         let backend = fake_backend(vec![sse(&chunks)]).await;
         let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
         let events = drive(&mut agent, "check it").await;
+
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::Notice(n)
+                if n.starts_with("stopped") && n.contains("repeating the same text"))),
+            "{events:?}"
+        );
+    }
+
+    /// A tool call the server holds back and reports in comments stops the turn once its text
+    /// repeats, before the call ends.
+    #[tokio::test]
+    async fn a_held_call_that_repeats_its_text_stops_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        let held =
+            ": loken-held \"    vulkan.opencl_moe_expert_layers_per_run = Vec::new();\\n\"\n\n";
+        let body: String = std::iter::repeat_n(held, 60).collect();
+        let body = format!(
+            "{body}data: {}\n\ndata: [DONE]\n\n",
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#
+        );
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let backend = fake_backend(vec![reply]).await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "edit it").await;
 
         assert!(
             events.iter().any(|e| matches!(e, AgentEvent::Notice(n)

@@ -24,6 +24,9 @@ pub enum StreamEvent {
     Call(ToolCallDelta),
     /// The server said it is still at work and has nothing to send yet: a keep-alive.
     Alive,
+    /// Text the server holds back while the model writes a tool call, sent as it grows.
+    /// It is read for loops and then dropped: the call itself comes as [`StreamEvent::Call`].
+    Held(String),
     /// The server is reading the prompt, and says how far it has got, in tokens.
     Prefill {
         done: u64,
@@ -330,6 +333,7 @@ impl BackendClient {
                 Err(e) => vec![Err(anyhow!("sse: {e}"))],
                 Ok(event) if event.event == "alive" => vec![Ok(StreamEvent::Alive)],
                 Ok(event) if event.event == "prefill" => vec![Ok(prefill_of(&event.data))],
+                Ok(event) if event.event == "held" => vec![Ok(held_of(&event.data))],
                 Ok(event) if event.data.trim() == "[DONE]" => {
                     let _ = event;
                     Vec::new()
@@ -390,18 +394,25 @@ impl BackendClient {
 /// The marker a loken server puts on the comment that says how far it has read a prompt.
 const PREFILL_COMMENT: &str = "loken-prefill";
 
+/// The marker a loken server puts on the comment that carries the text of a tool call it holds.
+const HELD_COMMENT: &str = "loken-held";
+
 /// An SSE comment line, without its terminator, as the event it stands for.
 /// That is the progress of a prompt being read when it says so, a keep-alive when not.
 fn comment_event(line: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(line);
-    let progress = text
-        .strip_prefix(':')
-        .map(str::trim_start)
+    let comment = text.strip_prefix(':').map(str::trim_start);
+    let progress = comment
         .and_then(|t| t.strip_prefix(PREFILL_COMMENT))
         .map(str::trim);
-    match progress {
-        Some(json) => format!("event: prefill\ndata: {json}\n\n").into_bytes(),
-        None => b"event: alive\ndata: {}\n\n".to_vec(),
+    // The held text is a JSON string, so it stays on the comment's one line.
+    let held = comment
+        .and_then(|t| t.strip_prefix(HELD_COMMENT))
+        .map(str::trim);
+    match (progress, held) {
+        (Some(json), _) => format!("event: prefill\ndata: {json}\n\n").into_bytes(),
+        (None, Some(json)) => format!("event: held\ndata: {json}\n\n").into_bytes(),
+        (None, None) => b"event: alive\ndata: {}\n\n".to_vec(),
     }
 }
 
@@ -498,6 +509,14 @@ pub(crate) fn prefill_of(data: &str) -> StreamEvent {
             done: p.done,
             total: p.total,
         },
+        Err(_) => StreamEvent::Alive,
+    }
+}
+
+/// The text a held event carries, or a keep-alive when it is not a JSON string.
+pub(crate) fn held_of(data: &str) -> StreamEvent {
+    match serde_json::from_str::<String>(data) {
+        Ok(text) => StreamEvent::Held(text),
         Err(_) => StreamEvent::Alive,
     }
 }
@@ -1364,6 +1383,16 @@ mod tests {
         let alive = String::from_utf8(comment_event(b": keep-alive")).expect("text");
         assert!(alive.starts_with("event: alive\n"), "{alive}");
         assert!(matches!(prefill_of("not json"), StreamEvent::Alive));
+        // The text of a held call is an event of its own too.
+        let held = String::from_utf8(comment_event(b": loken-held \"a\\nb\"")).expect("text");
+        assert!(held.starts_with("event: held\n"), "{held}");
+        let data = held
+            .lines()
+            .nth(1)
+            .and_then(|l| l.strip_prefix("data: "))
+            .expect("data");
+        assert!(matches!(held_of(data), StreamEvent::Held(t) if t == "a\nb"));
+        assert!(matches!(held_of("not a string"), StreamEvent::Alive));
     }
 }
 
