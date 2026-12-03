@@ -33,6 +33,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 
 ### Fixed
 
+- Agent: fit the history again when the server counts a prompt over its window.
 - Context: learn the model's window once the server has loaded it.
 - Backend: ask the server's model list once per model, even when it gives no window.
 - Context: read the model's window from a server named by its /v1 address.

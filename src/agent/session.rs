@@ -93,6 +93,43 @@ pub struct Occupancy {
     pub parts: Vec<(&'static str, usize)>,
 }
 
+/// The tokens a server counted for a prompt, and the tokens its window holds, read from a
+/// refusal that says the prompt is longer than the window.
+///
+/// Each number is the first run of digits after the word that names what it counts.
+/// A refusal that names no numbers gives `None`.
+pub fn refused_for_length(text: &str) -> Option<(usize, usize)> {
+    /// The first run of digits after `words`, or 0 when the sentence never got one.
+    fn number_after(text: &str, words: &str) -> usize {
+        text.find(words)
+            .map(|at| &text[at + words.len()..])
+            .and_then(|rest| {
+                rest.find(|c: char| c.is_ascii_digit())
+                    .map(|start| &rest[start..])
+            })
+            .map(|digits| {
+                let end = digits
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(digits.len());
+                digits[..end].parse().unwrap_or(0)
+            })
+            .unwrap_or(0)
+    }
+    // The sentence names the prompt first and the window after it, so the window is searched
+    // for only in what follows the count of the prompt.
+    let counted = number_after(text, "prompt");
+    let window = match text.find("prompt") {
+        Some(at) => number_after(&text[at..], "window"),
+        None => 0,
+    };
+    // A refusal only means something when the prompt is the longer of the two.
+    if counted > window && window > 0 {
+        Some((counted, window))
+    } else {
+        None
+    }
+}
+
 /// Conversation state for a single TUI session.
 pub struct Session {
     pub id: String,
@@ -698,6 +735,19 @@ impl Session {
             self.history[i].role == "user" && !self.history[i].content.starts_with(ELISION)
         })?;
         (first + 1..self.history.len()).find(|&i| self.history[i].role == "user")
+    }
+
+    /// Correct the ratio from what the server counted, with no smoothing.
+    ///
+    /// `sent_chars` is what this client sent and `counted_tokens` what the server counted.
+    /// The measured ratio replaces the estimate, inside the bounds `observe` keeps.
+    pub fn measure_ratio(&mut self, sent_chars: usize, counted_tokens: usize) {
+        if sent_chars == 0 || counted_tokens == 0 {
+            return;
+        }
+        let measured = (sent_chars as f64 / counted_tokens as f64).clamp(MIN_RATIO, MAX_RATIO);
+        self.chars_per_token = measured;
+        self.budget_chars = (self.usable_tokens as f64 * measured * SAFETY) as usize;
     }
 }
 
@@ -1349,5 +1399,77 @@ mod context_tests {
             s.size_chars() >= expected_min,
             "size should include arguments"
         );
+    }
+
+    /// The count a server gives for a prompt too long for its window, and the window it names,
+    /// are read from the sentence it refuses with.
+    /// A refusal that names no numbers cannot be acted on.
+    #[test]
+    fn a_refusal_for_length_names_its_numbers() {
+        let loken = concat!(
+            "backend 400 Bad Request: {\"error\":{\"message\":\"the prompt is 341375 tokens ",
+            "and the model's context window is 262144; shorten the conversation or load the ",
+            "model with a larger num_ctx\"}}"
+        );
+        assert_eq!(refused_for_length(loken), Some((341_375, 262_144)));
+        // A 400 that says nothing of length is left to the caller.
+        assert_eq!(
+            refused_for_length("backend 400 Bad Request: the model is not found"),
+            None,
+        );
+        // A refusal whose numbers cannot be read is left to the caller too.
+        assert_eq!(
+            refused_for_length("backend 400 Bad Request: the prompt is too long to send"),
+            None,
+        );
+    }
+
+    /// A request the server refused for length is measured against the count it gave, and the
+    /// history the client sends after is smaller than the one it refused.
+    #[test]
+    fn a_refusal_for_length_fits_the_history_to_fewer_characters() {
+        let mut s = Session::new("sys".into(), 1000, 0);
+        // Dense code: the estimate of a token's characters under-counts it.
+        for _ in 0..6 {
+            s.push(Message::user(
+                "fn x(i:usize)->usize{match i{0=>1;n=>n*1}}".repeat(5),
+            ));
+            s.push(Message::assistant(
+                "0x1F<<2|3^0xAB&0xCD==~1;let a=b[0];".repeat(5),
+            ));
+        }
+        let sent = s.size_chars();
+        // The client believed the history fit, and sent it whole.
+        assert!(
+            sent <= s.budget_chars(),
+            "the history was already cut: {sent}"
+        );
+        // The server counted the prompt at far more tokens than the estimate, in a window that
+        // cannot hold it.
+        let (counted, window) = refused_for_length(
+            "backend 400 Bad Request: the prompt is 4000 tokens and the window is 1000",
+        )
+        .expect("the refusal names its numbers");
+        s.measure_ratio(sent, counted);
+        assert_eq!(window, 1000);
+        // The budget now falls under the history, and the history is fitted again.
+        let budget = s.budget_chars();
+        assert!(budget < sent, "the budget did not fall: {budget}");
+        let dropped = s.compact();
+        assert!(dropped > 0, "the history was not shrunk");
+        assert!(s.size_chars() < sent, "the history did not shrink");
+    }
+
+    /// A history with no older step to drop cannot be made smaller.
+    #[test]
+    fn a_history_that_cannot_shrink_stays_whole() {
+        let mut s = Session::new("sys".into(), 1000, 0);
+        s.push(Message::user(
+            "fn x(i:usize)->usize{match i{0=>1;n=>n*1}}".repeat(40),
+        ));
+        // The budget falls under the history, and still nothing can be dropped.
+        s.measure_ratio(s.size_chars(), 4000);
+        assert_eq!(s.compact(), 0);
+        assert_eq!(s.compact(), 0);
     }
 }

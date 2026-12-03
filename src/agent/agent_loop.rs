@@ -2232,6 +2232,9 @@ impl Agent {
                     .await;
             }
             let sent_chars = self.session.size_chars();
+            // The characters of the history the request carries, which is what the server
+            // counts tokens for.
+            let mut history_chars = sent_chars;
             // Opened before the request goes out.
             // It holds what a decision about which model to ask could have used.
             let mut record = crate::agent::steps::StepRecord {
@@ -2380,6 +2383,54 @@ impl Agent {
                     .await;
                 record.after.model_ms += asked_at.elapsed().as_millis() as u64;
                 self.spend.model_ms += asked_at.elapsed().as_millis() as u64;
+            }
+
+            // A request the server refused because the prompt is longer than its window is
+            // fitted again and sent again.
+            // Each refusal corrects the ratio from the characters it refused.
+            // A fit that cannot shrink the history leaves the error to the match below, which
+            // ends the turn.
+            loop {
+                // The refusal is read from the message the server sent with its answer.
+                let refusal = if let Err(e) = &attempt {
+                    crate::agent::session::refused_for_length(&format!("{e:#}"))
+                } else {
+                    None
+                };
+                match refusal {
+                    // The request was answered, or the refusal names no numbers to act on.
+                    None => break,
+                    Some((counted, window)) => {
+                        // The window the server refused against is the one it serves.
+                        self.adopt_window(window, &events).await;
+                        // The ratio is corrected from the characters it refused to count, so
+                        // the budget falls under that window.
+                        self.session.measure_ratio(history_chars, counted);
+                        // The history is fitted again under the budget that follows.
+                        let _ = events.send(AgentEvent::Phase(Phase::Preparing)).await;
+                        self.session.compact();
+                        let fitted_chars = self.session.size_chars();
+                        if fitted_chars >= history_chars {
+                            // A fit that cannot shrink the history would send the same request
+                            // and be refused again.
+                            break;
+                        }
+                        history_chars = fitted_chars;
+                        let _ = events
+                            .send(AgentEvent::Notice(format!(
+                                "the server counted {counted} tokens for a window of {window}; \
+                                 the history is fitted again"
+                            )))
+                            .await;
+                        let _ = events.send(AgentEvent::Phase(Phase::Waiting)).await;
+                        let asked_at = std::time::Instant::now();
+                        attempt = self
+                            .stream_one(&turn_schema, &cancel, &events, &begun)
+                            .await;
+                        record.after.model_ms += asked_at.elapsed().as_millis() as u64;
+                        self.spend.model_ms += asked_at.elapsed().as_millis() as u64;
+                    }
+                }
             }
 
             let completion = match attempt {
