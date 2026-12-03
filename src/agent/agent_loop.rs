@@ -2140,7 +2140,7 @@ impl Agent {
             self.carry_tasks().await;
             // Re-reading the history has cost what compacting it costs: the history is held under
             // its present size for this compaction.
-            let due = self.reread.due(COMPACT_TO);
+            let mut due = self.reread.due(COMPACT_TO);
             if due {
                 self.session.hold_under_current_size();
             }
@@ -2155,14 +2155,22 @@ impl Agent {
                     .unwrap_or(1);
                 self.session.lighten(from);
                 if self.session.would_cut_from(from) {
+                    // A compaction due for its re-read cost never cuts the turn's own steps.
+                    // It is skipped while the turn fits the window, and its savings start again.
                     self.session.release();
-                    let why = match due {
-                        true => "its own steps cost more to re-read than compacting them saves",
-                        false => "the turn no longer fits the context window",
-                    };
-                    self.stop_on_steps(&events, format!("stopped after {step} steps: {why}"))
+                    if self.session.would_cut_from(from) {
+                        self.stop_on_steps(
+                            &events,
+                            format!(
+                                "stopped after {step} steps: the turn no longer fits the context \
+                                 window"
+                            ),
+                        )
                         .await;
-                    return Ok(());
+                        return Ok(());
+                    }
+                    self.reread.compacted(false);
+                    due = false;
                 }
             }
             let dropped = self.session.compact();

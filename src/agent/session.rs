@@ -1460,6 +1460,22 @@ mod context_tests {
         assert!(s.size_chars() < sent, "the history did not shrink");
     }
 
+    /// A history held under its size for a compaction would cut a turn that the window holds
+    /// once the hold is released.
+    #[test]
+    fn a_held_history_cuts_a_turn_the_window_holds() {
+        let mut s = Session::new("sys".into(), 100_000, 0);
+        s.push(Message::user("ask".to_string()));
+        for _ in 0..4 {
+            s.push(Message::assistant("a step of the turn ".repeat(20)));
+        }
+        assert!(!s.would_cut_from(1));
+        s.hold_under_current_size();
+        assert!(s.would_cut_from(1));
+        s.release();
+        assert!(!s.would_cut_from(1));
+    }
+
     /// A history with no older step to drop cannot be made smaller.
     #[test]
     fn a_history_that_cannot_shrink_stays_whole() {
