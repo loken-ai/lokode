@@ -2414,6 +2414,8 @@ impl Agent {
                         // The ratio is corrected from the characters it refused to count, so
                         // the budget falls under that window.
                         self.session.measure_ratio(history_chars, counted);
+                        // A tool result's share follows the measured ratio.
+                        self.ctx.max_output_chars = self.session.tool_output_chars();
                         // The history is fitted again under the budget that follows.
                         let _ = events.send(AgentEvent::Phase(Phase::Preparing)).await;
                         self.session.compact();
@@ -2498,6 +2500,8 @@ impl Agent {
                 match self.session.observe(sent_chars, usage.prompt_tokens) {
                     crate::agent::session::Observed::Quiet => {}
                     crate::agent::session::Observed::Budget(note) => {
+                        // A tool result's share follows the measured ratio.
+                        self.ctx.max_output_chars = self.session.tool_output_chars();
                         let _ = events.send(AgentEvent::Notice(note)).await;
                     }
                     // The backend cut the prompt, and what it read is the window it serves.

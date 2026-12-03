@@ -24,7 +24,10 @@ const SAFETY: f64 = 0.9;
 /// unusual.
 /// One malformed usage report cannot collapse the budget to nothing or inflate it past the
 /// window.
-const MIN_RATIO: f64 = 1.5;
+///
+/// A character takes at most 4 bytes of UTF-8, and a token holds at least 1 byte.
+/// Hex digits, numbers and symbols come close to 1 character a token.
+const MIN_RATIO: f64 = 0.25;
 const MAX_RATIO: f64 = 8.0;
 
 /// How far below the budget a compaction trims.
@@ -183,6 +186,11 @@ pub fn answer_reserve(context_tokens: usize, asked: usize) -> usize {
 /// The share is derived here beside the history budget, not chosen inside each tool.
 pub fn tool_output_chars(context_tokens: usize, reserve_tokens: usize) -> usize {
     context_tokens.saturating_sub(reserve_tokens) * CHARS_PER_TOKEN / 4
+}
+
+/// The share of [`tool_output_chars`], at a measured ratio of characters to tokens.
+fn tool_output_chars_at(usable_tokens: usize, chars_per_token: f64) -> usize {
+    (usable_tokens as f64 * chars_per_token) as usize / 4
 }
 
 /// What a whole file or a command's output may give one step: the history's budget shared
@@ -379,6 +387,11 @@ impl Session {
     /// Characters the history may currently occupy.
     pub fn budget_chars(&self) -> usize {
         self.budget()
+    }
+
+    /// What a single tool result may contribute, at the ratio measured so far.
+    pub fn tool_output_chars(&self) -> usize {
+        tool_output_chars_at(self.usable_tokens, self.chars_per_token)
     }
 
     /// The window's budget, or the hold under it while one is set.
@@ -1474,6 +1487,37 @@ mod context_tests {
         assert!(s.would_cut_from(1));
         s.release();
         assert!(!s.would_cut_from(1));
+    }
+
+    /// A tool result that tokenises near 1 character a token, refused by the server, is fitted
+    /// again, and the next result's share follows the measured ratio.
+    #[test]
+    fn a_dense_tool_result_refused_for_length_is_fitted_again() {
+        let mut s = Session::new("sys".into(), 10_000, 0);
+        s.push(Message::user("ask".to_string()));
+        for i in 0..3 {
+            s.push(Message::assistant(format!("step {i}")));
+            s.push(Message::tool("0f".repeat(2000), format!("c{i}")));
+        }
+        let sent = s.size_chars();
+        // The history fits a budget at 1.5 characters a token and not one at 1.15.
+        assert!(
+            sent > 10_000 * 115 * 9 / 1000 && sent < 10_000 * 15 * 9 / 100,
+            "{sent}"
+        );
+        let share = s.tool_output_chars();
+        // The server counts the hex near 1 character a token, past the window.
+        s.measure_ratio(sent, sent * 100 / 115);
+        assert!(s.budget_chars() < sent, "the budget did not fall");
+        assert!(
+            s.compact() > 0 || s.size_chars() < sent,
+            "the history was not fitted again"
+        );
+        assert!(s.size_chars() < sent, "the history did not shrink");
+        assert!(
+            s.tool_output_chars() < share,
+            "a tool result's share did not follow the ratio"
+        );
     }
 
     /// A history with no older step to drop cannot be made smaller.
