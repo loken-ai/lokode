@@ -33,6 +33,8 @@ pub enum Error {
     Decrypt,
     /// A message out of the handshake's order.
     Order,
+    /// The other end's ephemeral key gives an all-zero shared secret.
+    Key,
 }
 
 fn hash(parts: &[&[u8]]) -> [u8; LEN] {
@@ -261,9 +263,13 @@ impl Handshake {
         self.re = Some(PublicKey::from(bytes));
     }
 
+    /// The `ee` token: mix in the agreement of the local ephemeral key and the peer's.
     fn mix_ee(&mut self) -> Result<(), Error> {
         let re = self.re.ok_or(Error::Order)?;
         let shared = self.e.diffie_hellman(&re);
+        if !shared.was_contributory() {
+            return Err(Error::Key);
+        }
         self.sym.mix_key(shared.as_bytes());
         Ok(())
     }
@@ -365,5 +371,13 @@ mod tests {
         assert_eq!(r.read_message(&[0; 10]), Err(Error::Short));
         let mut i = Handshake::new(true, PSK, EI);
         assert_eq!(i.read_message(&[0; 64]), Err(Error::Order));
+    }
+
+    #[test]
+    fn an_ephemeral_key_of_low_order_is_refused() {
+        let mut i = Handshake::new(true, PSK, EI);
+        i.write_message(b"").unwrap();
+        let m2 = [0u8; LEN + TAG];
+        assert_eq!(i.read_message(&m2), Err(Error::Key));
     }
 }
