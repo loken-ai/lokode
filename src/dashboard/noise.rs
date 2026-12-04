@@ -8,6 +8,8 @@
 //! |---|---|
 //! | initiator to responder | `psk`, `e` |
 //! | responder to initiator | `e`, `ee` |
+//!
+//! The prologue is empty unless the handshake names one.
 
 use blake2::{Blake2s256, Digest};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -102,7 +104,7 @@ struct Symmetric {
 }
 
 impl Symmetric {
-    fn new() -> Self {
+    fn new(prologue: &[u8]) -> Self {
         // A name longer than the hash is hashed, as section 5.2 says.
         let h = hash(&[NAME]);
         let mut s = Self {
@@ -111,8 +113,7 @@ impl Symmetric {
             k: None,
             n: 0,
         };
-        // The prologue is empty.
-        s.mix_hash(&[]);
+        s.mix_hash(prologue);
         s
     }
 
@@ -182,8 +183,19 @@ pub struct Handshake {
 impl Handshake {
     /// A handshake with the group's pre-shared key and this end's ephemeral secret.
     pub fn new(initiator: bool, psk: [u8; LEN], ephemeral: [u8; LEN]) -> Self {
+        Self::with_prologue(initiator, psk, ephemeral, &[])
+    }
+
+    /// [`Self::new`] with both ends bound to `prologue`.
+    /// An end with another prologue fails to read the first message.
+    pub fn with_prologue(
+        initiator: bool,
+        psk: [u8; LEN],
+        ephemeral: [u8; LEN],
+        prologue: &[u8],
+    ) -> Self {
         Self {
-            sym: Symmetric::new(),
+            sym: Symmetric::new(prologue),
             initiator,
             e: StaticSecret::from(ephemeral),
             re: None,
