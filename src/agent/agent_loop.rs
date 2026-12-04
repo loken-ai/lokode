@@ -838,6 +838,11 @@ pub struct TurnTally {
     pub turn: u32,
     /// How many times a turn-end hook kept the turn going.
     pub held: u8,
+    /// How many times an answer naming as changed files the turn did not change kept it going.
+    pub claims_held: u8,
+    /// Whether a call changed the project without naming the files it changed.
+    /// A shell command is one.
+    pub unlisted_change: bool,
     /// How many times a proof of reconciling an agent's work was refused this turn.
     pub proofs_refused: u8,
     /// What the turn-end hooks said at the answer, once they let it end.
@@ -884,6 +889,20 @@ impl TurnTally {
         if !self.files.contains(&path) {
             self.files.push(path);
         }
+    }
+
+    /// The files `answer` presents as changed that the turn did not change.
+    ///
+    /// The turn's changes are the files its receipt names.
+    /// Nothing is returned once a call changed files it did not name.
+    fn unchanged_claims(&self, answer: &str, root: &std::path::Path) -> Vec<String> {
+        if self.unlisted_change {
+            return Vec::new();
+        }
+        crate::agent::claims::claimed(answer, root)
+            .into_iter()
+            .filter(|path| !self.files.contains(path))
+            .collect()
     }
 
     /// What the turn came to, or nothing when there is nothing worth saying.
@@ -2697,6 +2716,12 @@ impl Agent {
                     self.close_step(record);
                     continue;
                 }
+                // An answer that names as changed files the turn did not change goes on.
+                if let Some(told) = self.held_by_claims(&turn.text, &events).await {
+                    self.session.push(Message::user(told));
+                    self.close_step(record);
+                    continue;
+                }
                 // An answer that announces work it does not call goes on.
                 if self.speaks_next(&asked, &turn.text, &cancel, &events).await {
                     self.session.push(Message::user(speaker::CONTINUE));
@@ -2978,12 +3003,15 @@ impl Agent {
                         let _ = events.send(AgentEvent::Notice(said)).await;
                     }
                     if handed_on {
-                        for path in changed_paths(&result.content) {
-                            self.this_turn.touched(&path);
+                        let paths = changed_paths(&result.content);
+                        for path in &paths {
+                            self.this_turn.touched(path);
                             changed = true;
                         }
                         self.repeats.clear();
-                        self.record_change(&call.name, &events).await;
+                        let recorded = self.record_change(&call.name, &events).await;
+                        self.this_turn.unlisted_change |=
+                            paths.is_empty() && recorded != Some(false);
                     }
                     // A proof refused twice in a turn is a failed check like a write that did not
                     // compile: the stronger model is asked to do the reconciling.
@@ -3020,7 +3048,9 @@ impl Agent {
                             }
                             None => {}
                         }
-                        self.record_change(&call.name, &events).await;
+                        let recorded = self.record_change(&call.name, &events).await;
+                        self.this_turn.unlisted_change |=
+                            paths.is_empty() && recorded != Some(false);
                     }
                 }
             }
@@ -3516,8 +3546,50 @@ impl Agent {
         true
     }
 
-    /// How many times turn-end hooks may keep one turn going.
+    /// How many times one check at the end of a turn may keep the turn going.
     const HELD_AT_MOST: u8 = 2;
+
+    /// What the model is told when `answer` names as changed files the turn did not change.
+    ///
+    /// Planning changes nothing, so its answers are not read.
+    /// The turn goes on at most [`Self::HELD_AT_MOST`] times this way.
+    /// Once that is reached the turn ends, with a notice.
+    async fn held_by_claims(
+        &mut self,
+        answer: &str,
+        events: &mpsc::Sender<AgentEvent>,
+    ) -> Option<String> {
+        if self.cfg.mode == Mode::Plan {
+            return None;
+        }
+        let unchanged = self.this_turn.unchanged_claims(answer, &self.ctx.root);
+        if unchanged.is_empty() {
+            return None;
+        }
+        let names = unchanged.join(", ");
+        if self.this_turn.claims_held >= Self::HELD_AT_MOST {
+            let _ = events
+                .send(AgentEvent::Notice(format!(
+                    "the answer still names as changed files this turn did not change: \
+                     {names}; the turn ends"
+                )))
+                .await;
+            return None;
+        }
+        self.this_turn.claims_held += 1;
+        let _ = events
+            .send(AgentEvent::Notice(format!(
+                "the answer names as changed files this turn did not change: {names}; asking \
+                 the model to check ({} of {})",
+                self.this_turn.claims_held,
+                Self::HELD_AT_MOST
+            )))
+            .await;
+        Some(format!(
+            "Your answer presents these files as changed, but this turn did not change them: \
+             {names}. Make the change now, or say that nothing was changed."
+        ))
+    }
 
     /// How many refused proofs of one turn raise the session to the stronger model.
     const PROOFS_REFUSED_AT_MOST: u8 = 2;
@@ -3678,15 +3750,20 @@ impl Agent {
 
     /// Commit what a tool just changed, if a history is being kept.
     ///
+    /// Returns whether the project changed, or nothing when no history could tell.
+    ///
     /// A failure to record is reported and not fatal: losing the ability to undo is bad, and
     /// refusing to continue the turn over it would be worse.
-    async fn record_change(&self, tool: &str, events: &mpsc::Sender<AgentEvent>) {
-        let Some(cp) = &self.checkpoints else { return };
+    async fn record_change(&self, tool: &str, events: &mpsc::Sender<AgentEvent>) -> Option<bool> {
+        let Some(cp) = &self.checkpoints else {
+            return None;
+        };
         match cp.snapshot(tool, self.turn).await {
             Ok(Snapshot::Recorded(sha)) => {
-                tracing::info!(tool, turn = self.turn, %sha, "checkpoint recorded")
+                tracing::info!(tool, turn = self.turn, %sha, "checkpoint recorded");
+                Some(true)
             }
-            Ok(Snapshot::Unchanged) => {}
+            Ok(Snapshot::Unchanged) => Some(false),
             Err(e) => {
                 tracing::warn!(tool, why = %format!("{e:#}"), "could not record a checkpoint");
                 let _ = events
@@ -3694,6 +3771,7 @@ impl Agent {
                         "could not checkpoint after {tool}: {e:#}; /undo will not reach this change"
                     )))
                     .await;
+                None
             }
         }
     }
@@ -5558,6 +5636,97 @@ mod tests {
             assert_eq!(stopped(&events), None, "{events:?}");
             assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
         }
+    }
+
+    /// The notices that say an answer names as changed files the turn did not change.
+    fn claim_notices(events: &[AgentEvent]) -> Vec<&String> {
+        notices(events)
+            .into_iter()
+            .filter(|n| n.contains("as changed files this turn did not change"))
+            .collect()
+    }
+
+    /// An answer naming as changed a file the turn did not change goes on, and the model is told
+    /// which file.
+    #[tokio::test]
+    async fn an_answer_naming_an_unchanged_file_goes_on() {
+        let h = Harness::new(Answer::Yes);
+        std::fs::write(h.root.join("a.txt"), "x").unwrap();
+        let backend = fake_backend(vec![
+            answer_step("The tests pass.\n\nFiles changed: a.txt"),
+            answer_step("I read a.txt and ran the tests. Nothing was changed."),
+        ])
+        .await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "fix the bug").await;
+        let sent = backend.seen.lock().unwrap();
+        assert_eq!(sent.len(), 2, "{events:?}");
+        let told = last_message(&sent[1])["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(told.contains("did not change them: a.txt."), "{told}");
+        let said = claim_notices(&events);
+        assert_eq!(said.len(), 1, "{events:?}");
+        assert!(said[0].ends_with("a.txt; asking the model to check (1 of 2)"));
+        assert_eq!(stopped(&events), None, "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    /// An answer naming as changed a file the turn changed ends the turn.
+    #[tokio::test]
+    async fn an_answer_naming_a_changed_file_ends_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        let backend = fake_backend(vec![
+            tool_step(
+                "w",
+                "write_file",
+                serde_json::json!({"path": "b.txt", "content": "x"}),
+            ),
+            answer_step("Files changed: b.txt"),
+        ])
+        .await;
+        let mut agent = agent_with_all_tools(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "fix the bug").await;
+        assert_eq!(backend.seen.lock().unwrap().len(), 2, "{events:?}");
+        assert_eq!(agent.this_turn.files, ["b.txt"]);
+        assert!(claim_notices(&events).is_empty(), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    /// An answer naming no file as changed ends the turn.
+    #[tokio::test]
+    async fn an_answer_naming_no_changed_file_ends_the_turn() {
+        let h = Harness::new(Answer::Yes);
+        std::fs::write(h.root.join("a.txt"), "x").unwrap();
+        let backend = fake_backend(vec![answer_step(
+            "I read a.txt and ran the tests. They pass.",
+        )])
+        .await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "fix the bug").await;
+        assert_eq!(backend.seen.lock().unwrap().len(), 1, "{events:?}");
+        assert!(claim_notices(&events).is_empty(), "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
+    }
+
+    /// The turn goes on at most twice for files claimed and not changed, then ends with a notice.
+    #[tokio::test]
+    async fn the_answers_naming_unchanged_files_are_bounded() {
+        let h = Harness::new(Answer::Yes);
+        std::fs::write(h.root.join("a.txt"), "x").unwrap();
+        let backend = fake_backend(vec![answer_step("Files changed: a.txt"); 4]).await;
+        let mut agent = agent_for(&h, &backend, ToolProtocol::Native);
+        let events = drive(&mut agent, "fix the bug").await;
+        assert_eq!(backend.seen.lock().unwrap().len(), 3, "{events:?}");
+        let said = claim_notices(&events);
+        assert_eq!(said.len(), 3, "{events:?}");
+        assert!(said[0].ends_with("(1 of 2)"), "{events:?}");
+        assert!(said[1].ends_with("(2 of 2)"), "{events:?}");
+        assert!(said[2].starts_with("the answer still names"), "{events:?}");
+        assert!(said[2].ends_with("a.txt; the turn ends"), "{events:?}");
+        assert_eq!(stopped(&events), None, "{events:?}");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone)));
     }
 
     /// An answer with neither text nor a call is resumed as a cut one, without a check.

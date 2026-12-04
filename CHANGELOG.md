@@ -46,6 +46,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Tools: read the places a coloured build output names after a write.
 - Web fetch: keep the 2 ends of a long page and name a missing address.
 - Agent: send back the reasoning of a step that calls tools.
+- Agent: continue a turn whose answer names as changed a file the turn did not change.
 
 ## [0.5.1] - 2026-11-20
 
