@@ -56,7 +56,11 @@ pub enum Source {
         path: String,
     },
     /// A zip archive downloaded over HTTPS.
-    Archive(String),
+    Archive {
+        url: String,
+        /// The digest the archive must have, as hex, when the marketplace gives one.
+        sha256: Option<String>,
+    },
     /// A package of the npm registry, at a version when one is named.
     Npm {
         package: String,

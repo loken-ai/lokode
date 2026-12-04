@@ -538,9 +538,19 @@ pub fn source_of(entry: &Value) -> Result<crate::marketplace::Source, String> {
                     path: text(object, "path").ok_or("a git-subdir source has no path")?,
                 })
             }
-            Some("archive") => Ok(Source::Archive(
-                text(object, "url").ok_or("an archive source has no url")?,
-            )),
+            Some("archive") => {
+                let sha256 = text(object, "sha256");
+                if sha256
+                    .as_deref()
+                    .is_some_and(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err("an archive source's sha256 is not 64 hex characters".into());
+                }
+                Ok(Source::Archive {
+                    url: text(object, "url").ok_or("an archive source has no url")?,
+                    sha256: sha256.map(|d| d.to_ascii_lowercase()),
+                })
+            }
             Some("npm") => Ok(Source::Npm {
                 package: text(object, "package").ok_or("an npm source has no package")?,
                 version: text(object, "version"),
@@ -757,7 +767,8 @@ mod tests {
         );
     }
 
-    /// The 4 forms of a source are read.
+    /// The forms of a source are read.
+    /// An archive's digest is checked for its form and kept in lower case.
     #[test]
     fn a_marketplace_names_its_sources() {
         let (about, plugins) = marketplace_from(
@@ -768,7 +779,10 @@ mod tests {
                 {"name": "d", "source": {"source": "git-subdir", "url": "o/mono", "path": "tools/d"}},
                 {"name": "e", "source": {"source": "npm", "package": "e", "version": "1.2.0"}},
                 {"name": "f", "source": {"source": "archive", "url": "https://h/f.zip"}},
-                {"name": "g", "source": {"source": "command", "command": "make"}}
+                {"name": "g", "source": {"source": "command", "command": "make"}},
+                {"name": "h", "source": {"source": "archive", "url": "https://h/h.zip",
+                    "sha256": "6BFA50E3D2E00C052B46ABE51FFF89346AC803E45771F76DCF6DF1AB74CCA5E1"}},
+                {"name": "i", "source": {"source": "archive", "url": "https://h/i.zip", "sha256": "6bfa"}}
             ]}"#,
         )
         .unwrap();
@@ -796,8 +810,21 @@ mod tests {
         );
         assert_eq!(
             plugins[5].source,
-            Ok(Source::Archive("https://h/f.zip".into()))
+            Ok(Source::Archive {
+                url: "https://h/f.zip".into(),
+                sha256: None
+            })
         );
         assert!(plugins[6].source.is_err());
+        assert_eq!(
+            plugins[7].source,
+            Ok(Source::Archive {
+                url: "https://h/h.zip".into(),
+                sha256: Some(
+                    "6bfa50e3d2e00c052b46abe51fff89346ac803e45771f76dcf6df1ab74cca5e1".into()
+                )
+            })
+        );
+        assert!(plugins[8].source.is_err());
     }
 }

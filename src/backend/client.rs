@@ -52,14 +52,14 @@ pub enum Unsupported {
 pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<StreamEvent>> + Send>>;
 
 /// How many times to try again after a failure that looks temporary.
-const MAX_ATTEMPTS: usize = 3;
+pub(crate) const MAX_ATTEMPTS: usize = 3;
 
 /// How long a connection may stay silent before the client gives up.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Wait before the first retry.
 /// Doubled after each retry.
-const BACKOFF_BASE: Duration = Duration::from_millis(400);
+pub(crate) const BACKOFF_BASE: Duration = Duration::from_millis(400);
 
 pub struct BackendClient {
     http: reqwest::Client,

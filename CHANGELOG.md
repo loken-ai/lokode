@@ -18,6 +18,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 - Tools: filter grep by glob, show context lines, list files or counts, and limit its output.
 - Tools: replace every occurrence of a text with edit_file's replace_all.
 - Tools: write a long new file in several calls with write_file's append.
+- Plugins: check a plugin archive against the sha256 its marketplace gives.
 
 ### Changed
 
@@ -33,6 +34,7 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 
 ### Fixed
 
+- Plugins: resume a plugin archive download cut short and give up on a silent server.
 - Agent: fit the history again when the server counts a prompt over its window.
 - Context: learn the model's window once the server has loaded it.
 - Backend: ask the server's model list once per model, even when it gives no window.

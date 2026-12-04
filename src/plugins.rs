@@ -438,10 +438,13 @@ pub fn fetch_into(source: &crate::marketplace::Source, landing: &Path) -> Result
                 }
                 copy_tree(&real, landing)
             }
-            Source::Archive(url) => {
-                let bytes = download(url)?;
-                unpack(&bytes, &scratch)?;
-                copy_tree(&single_root(&scratch), landing)
+            Source::Archive { url, sha256 } => {
+                std::fs::create_dir_all(&scratch)?;
+                let archive = scratch.join("archive.zip");
+                download(url, sha256.as_deref(), &archive)?;
+                let out = scratch.join("unpacked");
+                unpack(&archive, &out)?;
+                copy_tree(&single_root(&out), landing)
             }
             Source::Npm { package, version } => {
                 std::fs::create_dir_all(&scratch)?;
@@ -490,8 +493,19 @@ pub fn fetch_into(source: &crate::marketplace::Source, landing: &Path) -> Result
     done
 }
 
-/// The bytes at `url`, over HTTPS.
-fn download(url: &str) -> Result<Vec<u8>> {
+/// Download the archive at `url` into the file `to`, over HTTPS.
+///
+/// A transfer cut short is taken up where it stopped, with a range request.
+/// A server that ignores the range sends the whole archive again, and the file starts over.
+/// The size the server declares bounds the file: a byte beyond it is refused.
+///
+/// A try that brings no byte counts against the attempts the backend client gets.
+/// A try that brings bytes starts the count again.
+/// The wait between 2 tries doubles as it does there.
+///
+/// The archive is refused when `sha256` is given and the file's digest differs.
+fn download(url: &str, sha256: Option<&str>, to: &Path) -> Result<()> {
+    use crate::backend::client::{BACKOFF_BASE, MAX_ATTEMPTS};
     // Over https, or over http to this machine.
     let local = url::Url::parse(url)
         .ok()
@@ -500,23 +514,176 @@ fn download(url: &str) -> Result<Vec<u8>> {
     if !url.starts_with("https://") && !(local && url.starts_with("http://")) {
         bail!("{url} is not an https address");
     }
+    let http = reqwest::Client::builder()
+        .connect_timeout(crate::mcp::client::TIMEOUT)
+        // A silence, not a duration: a large archive takes as long as it flows.
+        .read_timeout(crate::backend::client::READ_TIMEOUT)
+        .user_agent(concat!("lokode/", env!("CARGO_PKG_VERSION")))
+        .build()?;
+    // Opened to append: after `set_len(0)` the next write lands at the start.
+    std::fs::File::create(to).with_context(|| to.display().to_string())?;
+    let mut file = std::fs::OpenOptions::new().append(true).open(to)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let resp = reqwest::get(url).await.with_context(|| url.to_string())?;
-        if !resp.status().is_success() {
-            bail!("{url} answered {}", resp.status());
+        let mut barren = 0;
+        let mut delay = BACKOFF_BASE;
+        loop {
+            let failure = match transfer(&http, url, &mut file).await {
+                Ok(Transfer::Complete) => break,
+                Ok(Transfer::Cut { brought: true }) => {
+                    barren = 0;
+                    delay = BACKOFF_BASE;
+                    tracing::warn!(url, "archive download cut, resuming");
+                    continue;
+                }
+                Ok(Transfer::Cut { brought: false }) => anyhow!("the download was cut before a byte"),
+                Err(Try::Again(e)) => e,
+                Err(Try::Fatal(e)) => return Err(e),
+            };
+            barren += 1;
+            if barren == MAX_ATTEMPTS {
+                return Err(failure.context(format!("{url}: gave up after {MAX_ATTEMPTS} attempts")));
+            }
+            tracing::warn!(url, retry_in_ms = delay.as_millis(), why = %failure, "archive download failed");
+            tokio::time::sleep(delay).await;
+            delay *= 2;
         }
-        Ok(resp.bytes().await?.to_vec())
-    })
+        Ok(())
+    })?;
+    drop(file);
+    if let Some(want) = sha256 {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        std::io::copy(&mut std::fs::File::open(to)?, &mut hasher)?;
+        let got = format!("{:x}", hasher.finalize());
+        if !got.eq_ignore_ascii_case(want) {
+            bail!("{url} has the sha256 {got}, and its marketplace gives {want}");
+        }
+    }
+    Ok(())
 }
 
-/// Unpack a zip archive into `to`, refusing any name that would leave it.
-fn unpack(bytes: &[u8], to: &Path) -> Result<()> {
+/// How one request of a download ended.
+enum Transfer {
+    /// The file holds the whole archive.
+    Complete,
+    /// The body stopped before its end, after bringing bytes or not.
+    Cut { brought: bool },
+}
+
+/// Why a request of a download failed.
+enum Try {
+    /// A failure another request could get past: no connection, a silence, a busy server.
+    Again(anyhow::Error),
+    /// A refusal no other request changes.
+    Fatal(anyhow::Error),
+}
+
+/// Ask `url` for what `file` does not hold yet and append it there.
+async fn transfer(
+    http: &reqwest::Client,
+    url: &str,
+    file: &mut std::fs::File,
+) -> std::result::Result<Transfer, Try> {
+    use futures::StreamExt;
+    use reqwest::{header, StatusCode};
+    use std::io::Write;
+    let have = file.metadata().map_err(|e| Try::Fatal(e.into()))?.len();
+    let mut request = http.get(url);
+    if have > 0 {
+        request = request.header(header::RANGE, format!("bytes={have}-"));
+    }
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| Try::Again(anyhow::Error::new(e).context(url.to_string())))?;
+    let status = resp.status();
+    // The range `resp` holds: where it starts in the archive, and the archive's size.
+    let range = resp
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range);
+    let (from, total) = match status {
+        StatusCode::PARTIAL_CONTENT if have > 0 => match range {
+            Some((Some(from), total)) => (from, total),
+            _ => {
+                return Err(Try::Fatal(anyhow!(
+                    "{url} sent a part without saying which"
+                )))
+            }
+        },
+        StatusCode::RANGE_NOT_SATISFIABLE if have > 0 => {
+            return match range {
+                Some((None, Some(total))) if total == have => Ok(Transfer::Complete),
+                // The archive changed under the download: it starts over.
+                _ => {
+                    file.set_len(0).map_err(|e| Try::Fatal(e.into()))?;
+                    Ok(Transfer::Cut { brought: false })
+                }
+            };
+        }
+        s if s.is_success() => (0, resp.content_length()),
+        s if s.is_server_error()
+            || s == StatusCode::TOO_MANY_REQUESTS
+            || s == StatusCode::REQUEST_TIMEOUT =>
+        {
+            return Err(Try::Again(anyhow!("{url} answered {s}")));
+        }
+        s => return Err(Try::Fatal(anyhow!("{url} answered {s}"))),
+    };
+    if from != have {
+        file.set_len(0).map_err(|e| Try::Fatal(e.into()))?;
+        if from != 0 {
+            return Ok(Transfer::Cut { brought: false });
+        }
+    }
+    let mut held = from;
+    let mut body = resp.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let Ok(chunk) = chunk else {
+            return Ok(Transfer::Cut {
+                brought: held > from,
+            });
+        };
+        held += chunk.len() as u64;
+        if let Some(total) = total.filter(|t| held > *t) {
+            return Err(Try::Fatal(anyhow!(
+                "{url} sends more than the {total} bytes it declares"
+            )));
+        }
+        file.write_all(&chunk).map_err(|e| Try::Fatal(e.into()))?;
+    }
+    match total {
+        Some(total) if held < total => Ok(Transfer::Cut {
+            brought: held > from,
+        }),
+        _ => Ok(Transfer::Complete),
+    }
+}
+
+/// The start and the full size a `Content-Range` header names.
+/// `bytes 100-199/1000` is the part from 100 of 1000 bytes.
+/// `bytes */1000` names the size alone, and `bytes 100-199/*` the start alone.
+fn content_range(value: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let (span, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let total = match total {
+        "*" => None,
+        t => Some(t.parse().ok()?),
+    };
+    let from = match span {
+        "*" => None,
+        s => Some(s.split_once('-')?.0.parse().ok()?),
+    };
+    Some((from, total))
+}
+
+/// Unpack the zip archive in the file `archive` into `to`, refusing any name that would leave it.
+fn unpack(archive: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
     for at in 0..archive.len() {
         let mut entry = archive.by_index(at)?;
         // Ordinary files and directories only, named inside `to`.
@@ -535,9 +702,7 @@ fn unpack(bytes: &[u8], to: &Path) -> Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes)?;
-        std::fs::write(&target, bytes)?;
+        std::io::copy(&mut entry, &mut std::fs::File::create(&target)?)?;
         // Readable, and runnable when the archive says so.
         // The special bits the archive may carry are never kept.
         #[cfg(unix)]
@@ -804,7 +969,9 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let to = dir.path().join("out");
-        unpack(&bytes, &to).unwrap();
+        let archive = dir.path().join("archive.zip");
+        std::fs::write(&archive, &bytes).unwrap();
+        unpack(&archive, &to).unwrap();
         assert!(to.join("plug/plugin.toml").is_file());
         assert!(!dir.path().join("escape.txt").exists());
         assert!(!to.join("plug/link").exists());
@@ -818,6 +985,150 @@ mod tests {
             assert_eq!(mode & 0o7777, 0o755, "{mode:o}");
         }
         assert_eq!(single_root(&to), to.join("plug"));
+    }
+
+    /// A server on this machine that answers its requests in turn with `answers` and hangs up
+    /// after each.
+    /// It gives back its address and the head of each request it read.
+    fn serve(answers: Vec<Vec<u8>>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).unwrap() == 1 {
+                    head.push(byte[0]);
+                }
+                let _ = tx.send(String::from_utf8_lossy(&head).to_ascii_lowercase());
+                let _ = sock.write_all(&answer);
+                let _ = sock.flush();
+            }
+        });
+        (base, rx)
+    }
+
+    fn answer(head: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = head.replace('\n', "\r\n").into_bytes();
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A zip archive holding a plugin in a directory of its own.
+    fn plugin_zip() -> Vec<u8> {
+        use std::io::Write;
+        let mut bytes = Vec::new();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+        let plain = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("notes/plugin.toml", plain).unwrap();
+        zip.write_all(b"description = \"notes\"\n").unwrap();
+        zip.start_file("notes/commands/note.md", plain).unwrap();
+        zip.write_all(&[b'n'; 4096]).unwrap();
+        zip.finish().unwrap();
+        bytes
+    }
+
+    fn sha256_of(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    /// A download cut in the middle is taken up with a range from where it stopped.
+    /// The plugin lands whole, and its digest is checked.
+    #[test]
+    fn a_cut_archive_download_is_resumed() {
+        let zip = plugin_zip();
+        let (len, half) = (zip.len(), zip.len() / 2);
+        let (base, heads) = serve(vec![
+            answer(
+                &format!("HTTP/1.1 200 OK\ncontent-length: {len}\n"),
+                &zip[..half],
+            ),
+            answer(
+                &format!(
+                    "HTTP/1.1 206 Partial Content\ncontent-length: {}\n\
+                     content-range: bytes {half}-{}/{len}\n",
+                    len - half,
+                    len - 1
+                ),
+                &zip[half..],
+            ),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let landing = dir.path().join("plugins/notes");
+        let source = crate::marketplace::Source::Archive {
+            url: format!("{base}/notes.zip"),
+            sha256: Some(sha256_of(&zip)),
+        };
+        fetch_into(&source, &landing).unwrap();
+        assert!(landing.join("plugin.toml").is_file());
+        assert_eq!(
+            std::fs::read(landing.join("commands/note.md"))
+                .unwrap()
+                .len(),
+            4096
+        );
+        let first = heads.recv().unwrap();
+        let second = heads.recv().unwrap();
+        assert!(!first.contains("range:"), "{first}");
+        assert!(
+            second.contains(&format!("range: bytes={half}-")),
+            "{second}"
+        );
+    }
+
+    /// An archive whose digest differs from the one its marketplace gives is refused.
+    /// Nothing lands.
+    #[test]
+    fn an_archive_with_another_digest_is_refused() {
+        let zip = plugin_zip();
+        let (base, _heads) = serve(vec![answer(
+            &format!("HTTP/1.1 200 OK\ncontent-length: {}\n", zip.len()),
+            &zip,
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let landing = dir.path().join("plugins/notes");
+        let source = crate::marketplace::Source::Archive {
+            url: format!("{base}/notes.zip"),
+            sha256: Some(sha256_of(b"another archive")),
+        };
+        let e = fetch_into(&source, &landing).unwrap_err().to_string();
+        assert!(e.contains("sha256"), "{e}");
+        assert!(!landing.exists());
+    }
+
+    /// A busy server is asked again after a wait.
+    /// A server that ignores the range sends the whole archive, and the file starts over.
+    /// A refusal is not asked again.
+    #[test]
+    fn a_busy_server_is_asked_again_and_a_refusal_is_not() {
+        let zip = plugin_zip();
+        let len = zip.len();
+        let (base, heads) = serve(vec![
+            answer(
+                &format!("HTTP/1.1 200 OK\ncontent-length: {len}\n"),
+                &zip[..len / 3],
+            ),
+            answer("HTTP/1.1 503 Service Unavailable\ncontent-length: 0\n", b""),
+            answer(&format!("HTTP/1.1 200 OK\ncontent-length: {len}\n"), &zip),
+            answer("HTTP/1.1 404 Not Found\ncontent-length: 0\n", b""),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive.zip");
+        download(&format!("{base}/a.zip"), Some(&sha256_of(&zip)), &file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), zip);
+        assert_eq!(heads.try_iter().count(), 3);
+        let e = download(&format!("{base}/a.zip"), None, &file).unwrap_err();
+        assert!(e.to_string().contains("404"), "{e}");
+        assert_eq!(
+            heads.recv().unwrap().lines().next(),
+            Some("get /a.zip http/1.1")
+        );
     }
 
     /// A plugin is installed from git when agreed to, not otherwise.
