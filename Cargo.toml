@@ -79,13 +79,12 @@ x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 blake2 = "0.10.6"
 hmac = "0.12"
 socket2 = { version = "0.6", features = ["all"] }
+lopdf = { version = "0.47.0", default-features = false }
 
 # Landlock on Linux, whose syscalls are made directly so that what runs between fork and exec
 # is exactly two of them, and the signals that stop a hook's processes on any Unix.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-lopdf = { version = "0.47.0", default-features = false }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects"] }

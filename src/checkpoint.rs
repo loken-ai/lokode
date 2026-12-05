@@ -1160,6 +1160,7 @@ mod tests {
     }
 
     /// Executable scripts preserve their execute bit.
+    #[cfg(unix)]
     #[tokio::test]
     async fn checkout_at_turn_preserves_executable_mode() {
         use std::os::unix::fs::PermissionsExt;
