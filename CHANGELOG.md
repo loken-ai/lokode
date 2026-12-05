@@ -4,6 +4,8 @@ All notable changes to lokode. The format follows [Keep a Changelog](https://kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Added
 
 - Agent: continue a turn whose answer says the model has more to do.
